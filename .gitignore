@@ -1,2 +1,4 @@
-/target
-/tools
+target
+tools
+.idea
+.vscode

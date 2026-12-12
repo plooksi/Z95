@@ -10,8 +10,12 @@ use serde::{Deserialize, Serialize};
 pub struct Game {
     pub id: u64,
     pub name: String,
-    /// The game's folder on disk.
+    /// The game's folder. Updated when the folder is renamed.
     pub folder: PathBuf,
+    /// When the folder was created. A rename keeps this value, so it identifies the game
+    /// even after the folder has been renamed (including while the app was closed).
+    #[serde(default)]
+    pub created: Option<u64>,
     /// The F95Zone thread, e.g. https://f95zone.to/threads/some-game.12345/
     #[serde(default)]
     pub thread_url: String,
@@ -30,10 +34,25 @@ pub struct Game {
     /// False until the user confirms the installed version or types their own.
     #[serde(default)]
     pub version_confirmed: bool,
+    /// True once the onboarding prompt for this game was skipped. The game is then
+    /// not asked about again, and update fetching for it stays paused until the
+    /// user manually adds and confirms a version (which clears this).
+    #[serde(default)]
+    pub onboarding_skipped: bool,
 
     // Runtime-only state, never saved.
     #[serde(skip)]
     pub busy: bool,
+    /// True while a thread-link search for this game is in flight.
+    #[serde(skip)]
+    pub finding_link: bool,
+    /// A thread-link suggestion from the finder, waiting for the user to
+    /// confirm it is really this game's thread before it is stored (matching
+    /// is generous, so a suggestion can be wrong). Runtime-only.
+    #[serde(skip)]
+    pub pending_thread_url: Option<String>,
+    #[serde(skip)]
+    pub pending_thread_title: Option<String>,
     #[serde(skip)]
     pub error: Option<String>,
 }
@@ -46,11 +65,40 @@ impl Game {
         }
     }
 
+    /// True while fetching updates for this game is paused: the onboarding prompt
+    /// was skipped and no version has been manually confirmed since.
+    pub fn fetch_paused(&self) -> bool {
+        self.onboarding_skipped && !self.version_confirmed
+    }
+
+    /// Sets the installed version and whether it is confirmed, owning the
+    /// rule the call sites used to repeat by hand: confirming a version
+    /// ends any onboarding-skip pause (`confirmed` ⇒ `onboarding_skipped`
+    /// cleared). Setting an unconfirmed version (e.g. clearing it) leaves
+    /// a skip untouched.
+    pub fn set_installed_version(&mut self, version: String, confirmed: bool) {
+        self.installed_version = version;
+        self.version_confirmed = confirmed;
+        if confirmed {
+            self.onboarding_skipped = false;
+        }
+    }
+
+    /// Short status used in the game list. Follows the same order as the status icon.
     pub fn status_text(&self) -> String {
         if self.busy {
             "Checking...".into()
+        } else if self.finding_link {
+            "Finding thread link...".into()
+        } else if self.pending_thread_url.is_some() {
+            "Thread found — confirm link".into()
         } else if let Some(err) = &self.error {
             format!("Error: {err}")
+        } else if self.fetch_paused() {
+            // The unconfirmed warning itself lives by the installed version
+            // in the list (see ui::game_row); this must stay short enough
+            // for the status block.
+            "Checks paused".into()
         } else if self.thread_url.is_empty() {
             "Needs thread URL".into()
         } else if self.latest_version.is_none() {
@@ -73,8 +121,29 @@ pub struct Library {
     /// Game folders the user explicitly forgot, so they are not re-added on rescan.
     #[serde(default)]
     pub ignored: Vec<PathBuf>,
+    /// Creation times of forgotten folders. Matching by time keeps a renamed forgotten
+    /// folder ignored too.
+    #[serde(default)]
+    pub ignored_created: Vec<u64>,
     #[serde(default)]
     pub games: Vec<Game>,
+}
+
+/// What a scan changed. Used to tell the user what happened.
+#[derive(Debug, Default)]
+pub struct ScanReport {
+    pub added: usize,
+    /// (old folder name, new folder name) for each game that was found under a new name.
+    pub renamed: Vec<(String, String)>,
+    /// Display names of games removed because their folders no longer exist anywhere
+    /// in the watched folders.
+    pub removed: Vec<String>,
+}
+
+impl ScanReport {
+    pub fn changed(&self) -> bool {
+        self.added > 0 || !self.renamed.is_empty() || !self.removed.is_empty()
+    }
 }
 
 impl Library {
@@ -96,15 +165,19 @@ impl Library {
             fs::create_dir_all(dir)?;
         }
         let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        fs::write(path, json)
+        // Write to a temporary file first, like settings saving, so a crash
+        // mid-write can't corrupt the library.
+        let temp = path.with_extension("json.tmp");
+        fs::write(&temp, json)?;
+        fs::rename(&temp, &path)
     }
 
     fn next_id(&self) -> u64 {
         self.games.iter().map(|g| g.id).max().unwrap_or(0) + 1
     }
 
-    /// Adds a watched folder and immediately scans it. Returns how many games were added.
-    pub fn add_folder(&mut self, path: PathBuf) -> usize {
+    /// Adds a watched folder and scans it.
+    pub fn add_folder(&mut self, path: PathBuf) -> ScanReport {
         if !self.folders.contains(&path) {
             self.folders.push(path);
         }
@@ -113,66 +186,175 @@ impl Library {
 
     pub fn remove_folder(&mut self, folder: &Path) {
         self.folders.retain(|f| f.as_path() != folder);
-        self.games.retain(|g| !g.folder.starts_with(folder));
+        // Drop only games the removed folder actually covered: a game under a
+        // remaining (e.g. nested) watched folder stays, facts intact.
+        let remaining = self.folders.clone();
+        self.games.retain(|g| {
+            !g.folder.starts_with(folder)
+                || remaining.iter().any(|f| g.folder.starts_with(f))
+        });
     }
 
     pub fn forget_game(&mut self, id: u64) {
         if let Some(pos) = self.games.iter().position(|g| g.id == id) {
             let game = self.games.remove(pos);
+            if let Some(created) = game.created {
+                self.ignored_created.push(created);
+            }
             self.ignored.push(game.folder);
         }
     }
 
-    /// Looks at every watched folder and adds any new subfolders as games.
-    pub fn scan(&mut self) -> usize {
-        let mut added = 0;
+    /// Brings the library in line with the disk.
+    ///
+    /// - A game whose folder is still at the same path keeps its data.
+    /// - A game whose folder has been renamed is matched by creation time and keeps its data.
+    ///   Its entry is updated, not duplicated.
+    /// - Any other new subfolder becomes a new game.
+    /// - A game whose folder can't be found at all (neither at its old path nor under
+    ///   a new name) is removed from the library. It is not added to the ignored list,
+    ///   so if the folder comes back it is simply scanned as a new game again.
+    pub fn scan(&mut self) -> ScanReport {
+        let mut report = ScanReport::default();
 
-        for folder in self.folders.clone() {
-            let Ok(entries) = fs::read_dir(&folder) else {
+        // Every subfolder of every watched folder that hasn't been forgotten.
+        let mut found: Vec<(PathBuf, Option<u64>)> = Vec::new();
+        for root in &self.folders {
+            let Ok(entries) = fs::read_dir(root) else {
                 continue;
             };
-
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_dir()
-                    || self.ignored.contains(&path)
-                    || self.games.iter().any(|g| g.folder == path)
-                {
+                if !path.is_dir() {
                     continue;
                 }
-
-                let raw = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let (name, version) = parse_folder_name(&raw);
-
-                let id = self.next_id();
-                self.games.push(Game {
-                    id,
-                    name,
-                    folder: path,
-                    thread_url: String::new(),
-                    thread_title: String::new(),
-                    installed_version: version.unwrap_or_default(),
-                    latest_version: None,
-                    last_checked: None,
-                    version_confirmed: false,
-                    busy: false,
-                    error: None,
-                });
-                added += 1;
+                let created = created_secs(&path);
+                let forgotten = self.ignored.contains(&path)
+                    || created.map_or(false, |c| self.ignored_created.contains(&c));
+                if !forgotten {
+                    found.push((path, created));
+                }
             }
         }
 
+        // 1. Games whose folder is still where it was.
+        let mut claimed = vec![false; found.len()];
+        let mut matched = vec![false; self.games.len()];
+        for (gi, game) in self.games.iter_mut().enumerate() {
+            if let Some(fi) = found.iter().position(|(path, _)| *path == game.folder) {
+                matched[gi] = true;
+                claimed[fi] = true;
+                if game.created.is_none() {
+                    game.created = found[fi].1;
+                }
+            }
+        }
+
+        // 2. Games whose folder moved. A folder keeps its creation time when renamed, so an
+        //    unclaimed folder with the same creation time is the same game.
+        for (gi, game) in self.games.iter_mut().enumerate() {
+            if matched[gi] {
+                continue;
+            }
+            let Some(created) = game.created else {
+                continue;
+            };
+            let Some(fi) = found
+                .iter()
+                .enumerate()
+                .position(|(i, (_, c))| !claimed[i] && *c == Some(created))
+            else {
+                continue;
+            };
+
+            claimed[fi] = true;
+            let new_path = found[fi].0.clone();
+            let old_name = folder_name(&game.folder);
+            let new_name = folder_name(&new_path);
+            let (old_parsed, _) = parse_folder_name(&old_name);
+            let (new_parsed, new_version) = parse_folder_name(&new_name);
+
+            // Follow the folder name unless the user has given the game its own name.
+            if game.name == old_parsed {
+                game.name = new_parsed;
+            }
+            // Re-read the version from the new name unless the user has confirmed it.
+            if !game.version_confirmed {
+                game.installed_version = new_version.unwrap_or_default();
+            }
+            report.renamed.push((old_name, new_name));
+            game.folder = new_path;
+            matched[gi] = true;
+        }
+
+        // 3. Games matched by neither their old path nor a rename no longer exist in
+        //    any watched folder (deleted, or moved outside them). Remove them rather
+        //    than leaving "folder not found" entries behind for good. They are not
+        //    put on the ignored list, so a folder that comes back is found again.
+        let mut removed_names = Vec::new();
+        let mut index = 0;
+        self.games.retain(|game| {
+            let keep = matched[index];
+            index += 1;
+            if !keep {
+                removed_names.push(game.name.clone());
+            }
+            keep
+        });
+        report.removed = removed_names;
+
+        // 4. Anything left over is a new game.
+        for (fi, (path, created)) in found.iter().enumerate() {
+            if claimed[fi] {
+                continue;
+            }
+            let (name, version) = parse_folder_name(&folder_name(path));
+            let id = self.next_id();
+            self.games.push(Game {
+                id,
+                name,
+                folder: path.clone(),
+                created: *created,
+                thread_url: String::new(),
+                thread_title: String::new(),
+                installed_version: version.unwrap_or_default(),
+                latest_version: None,
+                last_checked: None,
+                version_confirmed: false,
+                onboarding_skipped: false,
+                busy: false,
+                finding_link: false,
+                pending_thread_url: None,
+                pending_thread_title: None,
+                error: None,
+            });
+            report.added += 1;
+        }
+
         self.games.sort_by_key(|g| g.name.to_lowercase());
-        added
+        report
     }
 }
 
+fn created_secs(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .created()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// The last component of a path, as display text.
+fn folder_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| sanitize(&n.to_string_lossy()))
+        .unwrap_or_else(|| sanitize(&path.display().to_string()))
+}
+
 fn config_path() -> PathBuf {
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("z95").join("library.json")
+    crate::settings::app_dir().join("library.json")
 }
 
 /// Where the library was saved before the app was renamed to Z95. Read only when the
@@ -182,32 +364,64 @@ fn legacy_config_path() -> PathBuf {
     base.join("f95-update-checker").join("library.json")
 }
 
-/// Turns a folder name such as "Some Game-v0.5-pc" into ("Some Game -pc", Some("v0.5")).
-/// This is a heuristic; the user can correct the name and version in the UI.
+/// Removes control characters and bidirectional override or isolate marks. Folder names and
+/// web pages can contain these to make text look different on screen from what it is.
+pub fn sanitize(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() && !is_bidi_override(c))
+        .collect()
+}
+
+fn is_bidi_override(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Platform tags games' folders and thread titles carry ("-pc", "Win",
+/// "Web", …) that are not part of the game name. One list for both contexts
+/// that consume it — trailing-tag stripping in `parse_folder_name` and
+/// token dropping in `f95::name_tokens` — so they cannot drift apart
+/// (previously "win" was only stripped and "web" only dropped).
+pub(crate) const PLATFORM_TAGS: [&str; 7] =
+    ["pc", "windows", "win", "android", "mac", "linux", "web"];
+
+/// Turns a folder name such as "Some_Game-v0.5-pc" into ("Some Game", Some("v0.5")):
+/// the version is extracted and trailing platform tags ("-pc", "Windows", …) are
+/// dropped rather than left dangling in the display name.
+/// Works for any Unicode name. This is a heuristic; the user can correct the name and version.
 pub fn parse_folder_name(raw: &str) -> (String, Option<String>) {
     static VERSION: OnceLock<Regex> = OnceLock::new();
     let re = VERSION.get_or_init(|| {
-        Regex::new(r"(?i)[-_ .]*[\[(]?(v?\d+(?:\.\d+)+[a-z0-9.]*)[\])]?").unwrap()
+        Regex::new(r"(?i)[-_ .]*[\[(]?(v?\d+(?:\.\d+)+[a-z0-9.]*)[])]?").unwrap()
     });
 
     let version = re
         .captures(raw)
         .map(|c| c[1].trim_end_matches('.').to_string());
 
-    let without_version = re.replace_all(raw, " ");
-    let name = without_version
-        .replace('_', " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let name = name.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    let cleaned = sanitize(raw);
+    let without_version = re.replace_all(&cleaned, " ");
+    let spaced = without_version.replace('_', " ");
+    let mut tokens: Vec<&str> = spaced.split_whitespace().collect();
+    while matches!(
+        tokens
+            .last()
+            .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()),
+        Some(t) if PLATFORM_TAGS.contains(&t.as_str())
+    ) {
+        tokens.pop();
+    }
+    let name = tokens.join(" ");
+    let name = name
+        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+        .to_string();
 
-    let name = if name.is_empty() { raw.to_string() } else { name };
+    let name = if name.is_empty() { sanitize(raw) } else { name };
     (name, version)
 }
 
 /// Returns true only if `latest` is clearly newer than `installed`.
-/// Compares the numeric parts ("v1.10" > "v1.9"). Letter suffixes are ignored.
+/// Compares every numeric part in order ("v1.10" > "v1.9"; numbers in letter
+/// suffixes count too, e.g. "1.0-final2" > "1.0").
 /// Returns false when either version has no numbers, so unknown versions never show as updates.
 pub fn is_newer(latest: &str, installed: &str) -> bool {
     let a = version_numbers(latest);
@@ -226,6 +440,23 @@ pub fn is_newer(latest: &str, installed: &str) -> bool {
     false
 }
 
+/// A version as displayed everywhere: trimmed, with exactly one leading
+/// "v" when it is numeric-looking. Stored versions come from inconsistent
+/// sources — folder names ("v1.04" or "1.04"), F95Zone's tracker, starter
+/// posts, title brackets — so the same pair could read "v1.04" next to
+/// "1.0.10". Display-only: storage and comparison (`is_newer`, which
+/// ignores the prefix) are untouched, and non-numeric versions ("Final")
+/// pass through unchanged.
+pub fn display_version(version: &str) -> String {
+    let version = version.trim();
+    let mut chars = version.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), _) if c.is_ascii_digit() => format!("v{version}"),
+        (Some('v' | 'V'), Some(c)) if c.is_ascii_digit() => format!("v{}", &version[1..]),
+        _ => version.to_string(),
+    }
+}
+
 fn version_numbers(version: &str) -> Vec<u64> {
     static NUMBER: OnceLock<Regex> = OnceLock::new();
     let re = NUMBER.get_or_init(|| Regex::new(r"\d+").unwrap());
@@ -241,6 +472,14 @@ pub fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// A counted noun phrase: `"1 game"` / `"3 games"`. Centralizes the
+/// singular/plural choice user-facing messages used to spell out as
+/// `game(s)`, `update(s)`, … (verb agreement, where a message needs it,
+/// stays at the call site).
+pub fn counted(n: usize, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
 pub fn time_ago(timestamp: u64) -> String {
     let secs = now_unix().saturating_sub(timestamp);
     if secs < 60 {
@@ -250,13 +489,47 @@ pub fn time_ago(timestamp: u64) -> String {
     } else if secs < 86_400 {
         format!("{} h ago", secs / 3600)
     } else {
-        format!("{} day(s) ago", secs / 86_400)
+        format!("{} ago", counted((secs / 86_400) as usize, "day", "days"))
+    }
+}
+
+/// A `Game` fixture for tests in other modules (app logic, ui rendering):
+/// confirmed/skipped as given, with a thread URL and in-memory-only folder.
+#[cfg(test)]
+pub(crate) fn test_game(id: u64, confirmed: bool, skipped: bool) -> Game {
+    Game {
+        id,
+        name: format!("game{id}"),
+        folder: PathBuf::from("games"),
+        created: None,
+        thread_url: "https://f95zone.to/threads/game.1/".into(),
+        thread_title: String::new(),
+        installed_version: "v1.0".into(),
+        latest_version: None,
+        last_checked: None,
+        version_confirmed: confirmed,
+        onboarding_skipped: skipped,
+        busy: false,
+        finding_link: false,
+        pending_thread_url: None,
+        pending_thread_title: None,
+        error: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Library,
+        sanitize,
+        parse_folder_name,
+        is_newer,
+        display_version,
+        now_unix,
+        test_game,
+        fs,
+        PathBuf,
+    };
 
     #[test]
     fn version_comparison() {
@@ -268,12 +541,156 @@ mod tests {
     }
 
     #[test]
+    fn display_version_normalises_the_leading_v() {
+        // The inconsistent pairs storage could produce side by side.
+        assert_eq!(display_version("v1.04"), "v1.04");
+        assert_eq!(display_version("1.0.10"), "v1.0.10");
+        assert_eq!(display_version("V2"), "v2");
+        assert_eq!(display_version(" 1.2.1 "), "v1.2.1");
+        // Non-numeric versions pass through; placeholders unaffected.
+        assert_eq!(display_version("Final"), "Final");
+        assert_eq!(display_version(""), "");
+        assert_eq!(display_version("vFinal"), "vFinal");
+    }
+
+    #[test]
     fn folder_name_parsing() {
         let (name, version) = parse_folder_name("Some_Game-v0.5-pc");
-        assert_eq!(name, "Some Game -pc");
+        assert_eq!(name, "Some Game");
         assert_eq!(version.as_deref(), Some("v0.5"));
 
         let (_, version) = parse_folder_name("Plain Name");
         assert_eq!(version, None);
+
+        // Every platform tag strips trailing, "Win"/"Web" included (the
+        // shared PLATFORM_TAGS list; see its doc comment).
+        for tagged in ["Some_Game_Win", "Some_Game_Web"] {
+            assert_eq!(
+                parse_folder_name(tagged),
+                ("Some Game".to_string(), None),
+                "{tagged}"
+            );
+        }
+    }
+
+    #[test]
+    fn setting_installed_version_owns_the_skip_clearing_rule() {
+        // Confirming clears an onboarding skip (and so lifts the pause).
+        let mut game = test_game(1, false, true);
+        game.set_installed_version("v2.0".into(), true);
+        assert_eq!(game.installed_version, "v2.0");
+        assert!(game.version_confirmed);
+        assert!(!game.onboarding_skipped);
+        assert!(!game.fetch_paused());
+
+        // Setting an unconfirmed (e.g. cleared) version leaves a skip alone.
+        let mut game = test_game(2, false, true);
+        game.set_installed_version(String::new(), false);
+        assert!(game.installed_version.is_empty());
+        assert!(!game.version_confirmed);
+        assert!(game.onboarding_skipped);
+        assert!(game.fetch_paused());
+    }
+
+    #[test]
+    fn unicode_folder_names() {
+        let (name, version) = parse_folder_name("日本語ゲーム-v1.0");
+        assert_eq!(name, "日本語ゲーム");
+        assert_eq!(version.as_deref(), Some("v1.0"));
+    }
+
+    #[test]
+    fn bidi_overrides_are_removed() {
+        assert_eq!(sanitize("Gam\u{202E}e"), "Game");
+    }
+
+    /// A temporary watched folder (with one game folder in it) that cleans itself up.
+    struct TempWatched {
+        root: PathBuf,
+        game: PathBuf,
+    }
+
+    impl TempWatched {
+        fn new(test: &str) -> Self {
+            let unique = format!(
+                "z95-test-{test}-{}-{}",
+                std::process::id(),
+                now_unix()
+            );
+            let root = std::env::temp_dir().join(unique).join("watched");
+            let game = root.join("Some_Game-v0.5");
+            fs::create_dir_all(&game).unwrap();
+            Self { root, game }
+        }
+
+        fn library(&self) -> Library {
+            let mut library = Library {
+                folders: vec![self.root.clone()],
+                ..Library::default()
+            };
+            library.scan();
+            library
+        }
+    }
+
+    impl Drop for TempWatched {
+        fn drop(&mut self) {
+            let _ = self.root.parent().map(|d| fs::remove_dir_all(d));
+        }
+    }
+
+    #[test]
+    fn missing_game_is_removed_automatically() {
+        let temp = TempWatched::new("removed");
+        let mut library = temp.library();
+        assert_eq!(library.games.len(), 1);
+
+        fs::remove_dir(&temp.game).unwrap();
+        let report = library.scan();
+
+        assert!(library.games.is_empty());
+        assert_eq!(report.removed, vec!["Some Game".to_string()]);
+        assert!(report.changed());
+        // Not ignored: if the folder comes back it is scanned as a new game again.
+        assert!(library.ignored.is_empty());
+        assert!(library.ignored_created.is_empty());
+    }
+
+    #[test]
+    fn renamed_game_keeps_its_entry_instead_of_being_removed() {
+        let temp = TempWatched::new("renamed");
+        let mut library = temp.library();
+        let id = library.games[0].id;
+        let new_path = temp.root.join("Some_Game-v0.6");
+
+        fs::rename(&temp.game, &new_path).unwrap();
+        let report = library.scan();
+
+        assert_eq!(library.games.len(), 1);
+        assert_eq!(library.games[0].id, id);
+        assert_eq!(library.games[0].folder, new_path);
+        assert_eq!(report.renamed.len(), 1);
+        assert!(report.removed.is_empty());
+    }
+
+    #[test]
+    fn skipped_onboarding_pauses_fetching_until_version_confirmed() {
+        let temp = TempWatched::new("paused");
+        let mut library = temp.library();
+        let game = &mut library.games[0];
+        // A freshly scanned game has been neither confirmed nor skipped.
+        assert!(!game.version_confirmed);
+        assert!(!game.fetch_paused());
+
+        // Skipping onboarding pauses fetching and says so in the status line,
+        // ahead of the generic "not checked" it would otherwise show.
+        game.onboarding_skipped = true;
+        assert!(game.fetch_paused());
+        assert!(game.status_text().contains("paused"), "{}", game.status_text());
+
+        // Manually confirming a version lifts the pause.
+        game.version_confirmed = true;
+        assert!(!game.fetch_paused());
+        assert!(!game.status_text().contains("paused"));
     }
 }

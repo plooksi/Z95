@@ -1,61 +1,647 @@
+//! F95Zone access. Thread pages are fetched only from HTTPS addresses on f95zone.to,
+//! and redirects there are followed only when they stay on that host. Responses are
+//! size-limited and checked, and the text taken from them is sanitised before display.
+//!
+//! Thread-link *discovery* is the one exception: F95Zone's own search returns its
+//! login page to unauthenticated clients, so finding a thread by game name goes
+//! through a web search restricted to `site:f95zone.to/threads`. Nothing from the
+//! search page is trusted — every candidate address is revalidated as a canonical
+//! F95Zone thread URL and matched against the game name before it can be stored.
+
+use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use regex::Regex;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, ClientBuilder};
+use reqwest::header::CONTENT_TYPE;
+use reqwest::redirect::Policy;
+use reqwest::Url;
 use scraper::{Html, Selector};
 
+use crate::model::{sanitize, PLATFORM_TAGS};
+
 const USER_AGENT: &str = "z95/0.1 (personal use; manual checks only)";
+const ALLOWED_HOST: &str = "f95zone.to";
+const ALLOWED_HOST_WWW: &str = "www.f95zone.to";
+const THREAD_PATH_PREFIX: &str = "/threads/";
+const MAX_REDIRECTS: usize = 3;
+const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_VERSION_CHARS: usize = 40;
+
+/// How long a request may take before it is given up on (both clients).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// DuckDuckGo HTML search endpoint used to discover thread links (F95Zone's
+/// own search needs a login; see the module docs).
+const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
+
+/// Site restriction prepended to every discovery search query.
+const SEARCH_SITE_QUERY: &str = "site:f95zone.to/threads";
 
 #[derive(Debug, Clone)]
 pub struct ThreadInfo {
     /// The thread title, e.g. "Some Game [v0.6] [Developer]".
     pub title: String,
-    /// The version found in the title, if any.
+    /// The current version as set by the website itself: the version F95Zone
+    /// tracks for the thread (see `fetch_sam_version`), falling back to the
+    /// starter post's `Version:` field, and only then to the title bracket.
+    /// Titles are poster-typed and frequently stale; the tracked version is not.
     pub version: Option<String>,
 }
 
-pub fn build_client() -> Result<Client, String> {
-    Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())
+/// A thread found by searching for a game's name, before it is trusted.
+#[derive(Debug, Clone)]
+pub struct ThreadCandidate {
+    pub title: String,
+    /// Canonical `https://f95zone.to/threads/<slug>/` address (already validated).
+    pub url: String,
 }
 
-/// Accepts a thread URL with or without the scheme and returns a normalized https URL.
-/// Returns None if it does not point to an F95Zone thread.
-pub fn normalize_thread_url(input: &str) -> Option<String> {
-    let rest = input
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("www.");
+/// True for an HTTPS address on F95Zone with no embedded credentials and no unusual port.
+fn is_f95_https(url: &Url) -> bool {
+    url.scheme() == "https"
+        && matches!(url.host_str(), Some(h) if h == ALLOWED_HOST || h == ALLOWED_HOST_WWW)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.port(), None | Some(443))
+}
 
-    if rest.starts_with("f95zone.to/threads/") {
-        Some(format!("https://{rest}"))
+/// Accepts a thread address typed by the user, with or without a scheme, and returns the
+/// canonical https form. Returns None for anything that is not a thread on F95Zone.
+pub fn normalize_thread_url(input: &str) -> Option<String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
+
+    let mut url = Url::parse(&candidate).ok()?;
+    if url.scheme() == "http" {
+        url.set_scheme("https").ok()?;
+    }
+    if is_f95_https(&url) && url.path().starts_with(THREAD_PATH_PREFIX) {
+        Some(url.to_string())
     } else {
         None
     }
 }
 
-pub fn fetch_thread(client: &Client, url: &str) -> Result<ThreadInfo, String> {
+/// Parses a stored thread address and checks it, returning an error message if it isn't safe.
+fn parse_thread(input: &str) -> Result<Url, String> {
+    let url = Url::parse(input.trim()).map_err(|_| "The thread URL is not valid".to_string())?;
+    if is_f95_https(&url) && url.path().starts_with(THREAD_PATH_PREFIX) {
+        Ok(url)
+    } else {
+        Err("The thread URL must be an https://f95zone.to/threads/ address".into())
+    }
+}
+
+/// Redirects are followed only to F95Zone over HTTPS. Anything else stops the request.
+fn redirect_policy() -> Policy {
+    Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            attempt.error("too many redirects")
+        } else if is_f95_https(attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// Configuration shared by both clients (thread fetching and link search);
+/// they differ only in redirect policy, passed in by the caller.
+fn client_builder(redirect: Policy) -> ClientBuilder {
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(REQUEST_TIMEOUT)
+        .redirect(redirect)
+        .https_only(true)
+}
+
+pub fn build_client() -> Result<Client, String> {
+    client_builder(redirect_policy())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+pub fn fetch_thread(client: &Client, input: &str) -> Result<ThreadInfo, String> {
+    let url = parse_thread(input)?;
+    let thread_id = thread_id_from_url(&url);
+    let info = fetch_thread_page(client, &url)?;
+
+    // Prefer the version the website itself has set for this thread (its
+    // tracked current version) over anything scraped from the page. A failed
+    // or untracked lookup falls back to the page-derived version.
+    let sam_version =
+        thread_id.and_then(|id| fetch_sam_version(client, id).ok().flatten());
+    Ok(ThreadInfo {
+        version: sam_version.or(info.version),
+        ..info
+    })
+}
+
+/// Fetches and parses one thread page, refusing threads that are not the
+/// game's own thread: translation requests, mods, and upcoming-game
+/// announcements (see `is_translation_request`, `is_mod_thread_page` and
+/// `is_upcoming_thread`). A stored or manually entered link to one of those
+/// must never be scraped for a version.
+fn fetch_thread_page(client: &Client, url: &Url) -> Result<ThreadInfo, String> {
+    let address = url.to_string();
     let response = client
-        .get(url)
+        .get(url.clone())
         .send()
         .map_err(|e| format!("request failed: {e}"))?;
+    let html = read_html_response(response)?;
+    let info = parse_thread_page(&html)?;
 
+    if is_translation_request(&info.title, &address) {
+        return Err("That thread is a translation request, not a game thread".into());
+    }
+    if is_mod_thread_page(&info.title, &html) {
+        return Err("That thread is a mod, not a game thread".into());
+    }
+    if is_upcoming_thread(&info.title, &address) {
+        return Err("That thread is upcoming (unreleased), not a game thread".into());
+    }
+    Ok(info)
+}
+
+/// The numeric thread id from a thread URL's `<slug>.<id>` segment (page-2
+/// style suffixes after it are skipped).
+fn thread_id_from_url(url: &Url) -> Option<u64> {
+    url.path_segments()?.rev().find_map(|segment| {
+        segment
+            .rsplit('.')
+            .next()
+            .and_then(|id| id.parse::<u64>().ok())
+    })
+}
+
+/// The version F95Zone itself tracks for a thread, from its checker endpoint:
+/// `GET /sam/checker.php?threads=<id>` → `{"status":"ok","msg":{"<id>":"v1.2"}}`.
+/// Returns Ok(None) when the thread is untracked or its version is "Unknown".
+fn fetch_sam_version(client: &Client, thread_id: u64) -> Result<Option<String>, String> {
+    let mut endpoint = Url::parse("https://f95zone.to/sam/checker.php")
+        .map_err(|_| "could not build the version checker address".to_string())?;
+    endpoint
+        .query_pairs_mut()
+        .append_pair("threads", &thread_id.to_string());
+
+    let response = client
+        .get(endpoint)
+        .send()
+        .map_err(|e| format!("version request failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let body = read_body_limited(response)?;
+    Ok(parse_sam_version(&body, thread_id))
+}
+
+/// Extracts one thread's version from a checker response body. Anything other
+/// than a successful response carrying a usable version for this id is None
+/// (including F95Zone's "Unknown" sentinel for untracked threads).
+fn parse_sam_version(body: &str, thread_id: u64) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    if value.get("status")?.as_str()? != "ok" {
+        return None;
+    }
+    let version = value
+        .get("msg")?
+        .get(thread_id.to_string())?
+        .as_str()?
+        .trim();
+    if version.is_empty() || version == "Unknown" {
+        return None;
+    }
+    Some(limit(&sanitize(version), MAX_VERSION_CHARS))
+}
+
+/// Checks a response is a successful HTML page and reads it, size-limited so a
+/// huge response can't exhaust memory.
+fn read_html_response(response: reqwest::blocking::Response) -> Result<String, String> {
     let status = response.status();
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
     }
 
-    let body = response
-        .text()
+    let is_html = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map_or(false, |v| v.starts_with("text/html"));
+    if !is_html {
+        return Err("The page is not an HTML page".into());
+    }
+
+    read_body_limited(response)
+}
+
+/// Reads a response body up to the size limit, lossily decoded. The size cap
+/// keeps a huge response from exhausting memory.
+fn read_body_limited(response: reqwest::blocking::Response) -> Result<String, String> {
+    let mut body = Vec::new();
+    let mut limited = response.take(MAX_BODY_BYTES);
+    limited
+        .read_to_end(&mut body)
         .map_err(|e| format!("could not read page: {e}"))?;
 
-    parse_thread_page(&body)
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
+
+/// Client for the thread-link search. Separate from the thread client because
+/// its redirect policy must not be tied to the F95Zone host (the search page
+/// itself lives elsewhere); HTTPS-only and limited redirects still apply. The
+/// result *links* it parses are never followed — they are revalidated first.
+pub fn build_search_client() -> Result<Client, String> {
+    client_builder(Policy::limited(MAX_REDIRECTS))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Searches the web for a game's F95Zone thread and returns the best-matching
+/// candidate as a *suggestion* for the user to confirm (matching is generous —
+/// see `ranked_thread_matches` — so a wrong suggestion is possible and must never
+/// be stored unchecked), or an error if nothing plausibly matches the name.
+/// Translation-request, mod and upcoming-game threads are never suggested:
+/// they match the name just as well as the real thread but are not it.
+/// Title/slug markers exclude most of them (`is_translation_request`,
+/// `is_mod_thread_title`, `is_upcoming_thread`), and each surviving
+/// candidate is then verified by fetching it (`fetch_thread` rejects
+/// mod/request/upcoming threads even when the search title hides the type,
+/// and the fetch must yield a discoverable version — starter-post field,
+/// title bracket, or F95Zone's tracked version — which announcement and
+/// request threads do not have); rejected or unfetchable candidates fall
+/// through to the next best match.
+/// (F95Zone's own search requires a login, so discovery goes through a search
+/// restricted to `site:f95zone.to/threads`; see the module docs.)
+pub fn fetch_thread_link(client: &Client, game_name: &str) -> Result<ThreadCandidate, String> {
+    let name = game_name.trim();
+    if name.is_empty() {
+        return Err("The game has no name to search for".into());
+    }
+
+    let mut search =
+        Url::parse(SEARCH_URL).map_err(|_| "could not build the search address".to_string())?;
+    search
+        .query_pairs_mut()
+        .append_pair("q", &format!("{SEARCH_SITE_QUERY} {name}"));
+
+    let response = client
+        .get(search)
+        .send()
+        .map_err(|e| format!("search request failed: {e}"))?;
+    let html = read_html_response(response)?;
+
+    let candidates = parse_search_results(&html);
+    if candidates.is_empty() && search_was_blocked(&html) {
+        return Err(
+            "DuckDuckGo blocked the search (rate limit?) — try again later, or enter the thread URL manually"
+                .into(),
+        );
+    }
+    // Verify ranked candidates best-first by fetching them: a mod,
+    // translation-request or upcoming thread can hide its type in the
+    // search title (and, with bracketed trailers stripped for matching,
+    // tie exactly with the real thread), but not on its own page — and
+    // announcement/request threads yield no discoverable version there.
+    // A candidate whose verification *request* fails (F95Zone rejecting or
+    // rate-limiting us, a network error) is not evidence against it like
+    // the semantic rejections are, so remember the first such error: if no
+    // candidate verifies, surface it rather than claiming no thread
+    // matches, which would send the user down the wrong path entirely.
+    let mut request_error: Option<String> = None;
+    for candidate in ranked_thread_matches(name, &candidates) {
+        match fetch_thread(client, &candidate.url) {
+            Ok(info) if info.version.is_some() => return Ok(candidate),
+            Err(e) if is_request_error(&e) && request_error.is_none() => {
+                request_error = Some(e);
+            }
+            _ => {}
+        }
+    }
+    match request_error {
+        Some(e) => Err(format!(
+            "Search found thread candidates, but F95Zone rejected the verification requests ({e}) — try again later, or enter the thread URL manually"
+        )),
+        None => Err(
+            "No F95Zone thread confidently matches that name — enter the thread URL manually"
+                .into(),
+        ),
+    }
+}
+
+/// Whether a `fetch_thread` error means the request itself failed (F95Zone
+/// rejected or rate-limited it, or the network machinery gave up) as
+/// opposed to the page being fetched and assessed (a mod, translation
+/// request or upcoming thread, or a page with no recognisable title).
+/// This matches on the prefixes `fetch_thread_page`/`read_html_response`
+/// produce — they are all constructed in this module.
+fn is_request_error(error: &str) -> bool {
+    error.starts_with("request failed:")
+        || error.starts_with("HTTP ")
+        || error.starts_with("could not read page:")
+        || error == "The page is not an HTML page"
+}
+
+/// Whether a search response page is DuckDuckGo's bot-check ("anomaly")
+/// page rather than results: it returns HTTP 200 with no result links, so
+/// without this check it is indistinguishable from a genuine no-match.
+fn search_was_blocked(html: &str) -> bool {
+    html.contains("anomaly-modal")
+}
+
+/// Extracts thread candidates from a DuckDuckGo HTML results page. Only links
+/// that canonicalise to a real F95Zone thread survive; anything else (other
+/// hosts, non-thread paths, page-2 variants of an already-seen thread) is
+/// dropped or normalised away.
+pub fn parse_search_results(html: &str) -> Vec<ThreadCandidate> {
+    let doc = Html::parse_document(html);
+    let Ok(selector) = Selector::parse("a.result__a") else {
+        return Vec::new();
+    };
+
+    let mut seen = Vec::new();
+    let mut candidates = Vec::new();
+    for element in doc.select(&selector) {
+        let Some(href) = element.value().attr("href") else {
+            continue;
+        };
+        let Some(target) = ddg_target(href) else {
+            continue;
+        };
+        let Some(url) = canonical_thread_url(&target) else {
+            continue;
+        };
+        if seen.contains(&url) {
+            continue;
+        }
+        seen.push(url.clone());
+
+        let raw: String = element.text().collect();
+        let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = limit(&sanitize(&joined), MAX_TITLE_CHARS);
+        let title = match title.strip_suffix(" - F95zone") {
+            Some(stripped) => stripped.trim().to_string(),
+            None => title,
+        };
+        // Translation-request, mod and upcoming threads are never game
+        // candidates, however well their titles match the game name (see
+        // `is_translation_request` / `is_mod_thread_title` /
+        // `is_upcoming_thread`).
+        if is_translation_request(&title, &url)
+            || is_mod_thread_title(&title)
+            || is_upcoming_thread(&title, &url)
+        {
+            continue;
+        }
+        candidates.push(ThreadCandidate { title, url });
+    }
+    candidates
+}
+
+/// The real address behind a search-result link: DuckDuckGo wraps results in a
+/// redirect whose `uddg` query value is the (percent-encoded) target. Direct
+/// links are returned as-is. The caller must still validate the result.
+fn ddg_target(href: &str) -> Option<String> {
+    let with_scheme = if let Some(rest) = href.strip_prefix("//") {
+        format!("https://{rest}")
+    } else {
+        href.to_string()
+    };
+    let parsed = Url::parse(&with_scheme).ok()?;
+    Some(
+        parsed
+            .query_pairs()
+            .find(|(key, _)| key == "uddg")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or(with_scheme),
+    )
+}
+
+/// Canonicalises an address to `https://f95zone.to/threads/<slug>/`, dropping
+/// any trailing page number, query or fragment. None unless it really is an
+/// F95Zone thread address.
+fn canonical_thread_url(raw: &str) -> Option<String> {
+    let normalized = normalize_thread_url(raw)?;
+    let url = Url::parse(&normalized).ok()?;
+    let mut segments = url.path_segments()?.filter(|s| !s.is_empty());
+    if segments.next()? != "threads" {
+        return None;
+    }
+    Some(format!("https://f95zone.to/threads/{}/", segments.next()?))
+}
+
+/// True when a thread is a translation *request* — someone asking for a game
+/// to be translated (F95Zone's "Translation Requests" forum) — rather than
+/// the game's own thread. Such threads are never a game's thread: they are
+/// not the game, carry no reliable version, and match the game name just as
+/// well as the real thread, so they must never be picked (or fetched).
+///
+/// F95Zone marks them with a "[Translation Request]" title prefix —
+/// sometimes after an engine prefix ("RPGM - [Translation Request] Eden"),
+/// sometimes as a suffix, sometimes unbracketed — mirrored in the URL slug
+/// ("translation-request-<game>.<id>", "…-translation-request.<id>").
+/// Detection therefore runs on the raw title *and* the slug: on the raw
+/// title because `match_title_tokens` strips bracketed segments, which
+/// would strip the marker itself; on the slug in case a search-result title
+/// was truncated. The word pair must be adjacent, so a game that merely
+/// mentions translation ("Translation Club", a fan-translation thread) is
+/// unaffected.
+fn is_translation_request(title: &str, url: &str) -> bool {
+    fn has_marker(text: &str) -> bool {
+        let lowered = text.to_lowercase();
+        let tokens: Vec<&str> = lowered
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect();
+        tokens
+            .windows(2)
+            .any(|pair| pair[0] == "translation" && (pair[1] == "request" || pair[1] == "requests"))
+    }
+    has_marker(title) || has_marker(url)
+}
+
+/// True when a search-result title carries F95Zone's "Mod" thread prefix:
+/// mod threads are about a game (a fan mod for it), not the game itself, and
+/// match the game name just as well — with bracketed trailers stripped for
+/// matching (`match_title_tokens`), "Unholy Maiden [Seed Of Profanity]
+/// [FINAL] [Dragna Studios]" ties exactly with the real thread, "Unholy
+/// Maiden [v1.09] [Unit 03]". Real mod titles lead with the prefix
+/// ("Mod - RPGM - Completed - …", occasionally "[Mod] …"); the separator is
+/// required so a game merely starting with the word "Mod" ("Mod Squad") is
+/// not mistaken for one. Search titles do not always carry the prefix,
+/// which is why fetched pages are also checked (`is_mod_thread_page`).
+fn is_mod_thread_title(title: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    title.starts_with("mod -")
+        || title.starts_with("mod-")
+        || title.starts_with("mod:")
+        || title.starts_with("[mod]")
+}
+
+/// True when a fetched thread page is a mod thread: its heading carries a
+/// "Mod" prefix label, or its starter post uses the mod template
+/// ("Game/Creator: …" / "Modder: …" fields that game threads do not have).
+/// Either signal is on the page itself, where a search-result title may
+/// hide the thread type entirely.
+fn is_mod_thread_page(title: &str, html: &str) -> bool {
+    if is_mod_thread_title(title) {
+        return true;
+    }
+    let doc = Html::parse_document(html);
+    if let Ok(selector) = Selector::parse("h1.p-title-value .label")
+        && doc
+            .select(&selector)
+            .any(|el| el.text().collect::<String>().trim().eq_ignore_ascii_case("mod"))
+    {
+        return true;
+    }
+    starter_post_text(&doc).is_some_and(|text| {
+        static MODDER_FIELD: OnceLock<Regex> = OnceLock::new();
+        let re = MODDER_FIELD.get_or_init(|| Regex::new(r"(?im)^\s*Modder\s*:").expect("valid regex"));
+        re.is_match(&text)
+    })
+}
+
+/// True when a thread is an *upcoming* game's announcement thread rather
+/// than the released game's thread. F95Zone marks these with a bracketed
+/// "[Upcoming]" segment in the title ("RPGM - [Upcoming] [Unit 03] Unholy
+/// Maiden" — bracket-stripped for matching, it ties exactly with the real
+/// thread, and its long discussion history ranks it highly in search),
+/// mirrored at the start of the slug ("upcoming-<game>.<id>"). An
+/// announcement thread has no released version to check against. The marker
+/// must be that bracket, a leading "Upcoming", or the slug's leading
+/// segment, so a released game merely containing the word elsewhere in its
+/// name ("The Upcoming …") is unaffected; the developer tag that usually
+/// sits between [Upcoming] and the name is irrelevant either way.
+fn is_upcoming_thread(title: &str, url: &str) -> bool {
+    let title = title.trim().to_lowercase();
+    let bracketed = title.contains("[upcoming]");
+    let leading = title.starts_with("upcoming")
+        && title["upcoming".len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+    let slug = url.split("/threads/").nth(1).unwrap_or("");
+    let slug_leading =
+        slug.starts_with("upcoming-") || slug.starts_with("upcoming.") || slug == "upcoming";
+    bracketed || leading || slug_leading
+}
+
+/// Words that identify a game by name: lowercase alphanumeric tokens of length
+/// at least two, minus platform tags (`PLATFORM_TAGS`, e.g. "-pc") folder
+/// names often carry that thread titles usually omit.
+fn name_tokens(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= 2 && !PLATFORM_TAGS.contains(t))
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Tokens of a thread title for matching, with bracketed segments removed:
+/// titles carry `[v1.0] [Developer]` trailers that are not part of the game
+/// name and would otherwise pollute the token set.
+fn match_title_tokens(title: &str) -> Vec<String> {
+    let mut cleaned = String::new();
+    let mut depth: u32 = 0;
+    for c in title.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => cleaned.push(c),
+            _ => {}
+        }
+    }
+    name_tokens(&cleaned)
+}
+
+/// Ranks the candidates whose titles plausibly match the game name, best
+/// first (search rank breaks ties), generously:
+/// folder-derived names are often much longer than the thread title (edition,
+/// platform and other suffixes), so matching is by token F1 — symmetric in
+/// both directions — with an additional subset rule (a short thread title
+/// fully contained in a long folder name is a strong match even at low
+/// recall). A title that is a prefix of the name (or vice versa) gets a small
+/// bonus; search rank breaks ties. Empty when nothing is even plausibly
+/// the game.
+///
+/// Generosity trades precision for recall, so callers must not store the
+/// result unchecked: `fetch_thread_link` verifies each candidate by
+/// fetching its page (rejecting mod/request threads whose search titles
+/// hide their type), and its result is a *suggestion* the user confirms
+/// before it becomes the game's thread link.
+fn ranked_thread_matches(
+    game_name: &str,
+    candidates: &[ThreadCandidate],
+) -> Vec<ThreadCandidate> {
+    let unique = |tokens: Vec<String>| -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for token in tokens {
+            if !seen.contains(&token) {
+                seen.push(token);
+            }
+        }
+        seen
+    };
+    let want = unique(name_tokens(game_name));
+    if want.is_empty() {
+        return Vec::new();
+    }
+
+    let mut scored: Vec<(f32, &ThreadCandidate)> = Vec::new();
+    for candidate in candidates {
+        // Never rank a translation-request, mod or upcoming thread, even
+        // if it is the only plausible match. `parse_search_results`
+        // already drops them; this keeps the guarantee for candidates from
+        // any other caller. (A mod thread whose search title lacks the
+        // "Mod" prefix can still slip through here — `fetch_thread_link`'s
+        // page fetch is what catches those.)
+        if is_translation_request(&candidate.title, &candidate.url)
+            || is_mod_thread_title(&candidate.title)
+            || is_upcoming_thread(&candidate.title, &candidate.url)
+        {
+            continue;
+        }
+        let have = unique(match_title_tokens(&candidate.title));
+        if have.is_empty() {
+            continue;
+        }
+        let matched = want.iter().filter(|t| have.contains(t)).count();
+        let recall = matched as f32 / want.len() as f32;
+        let precision = matched as f32 / have.len() as f32;
+        let f1 = if recall + precision > 0.0 {
+            2.0 * recall * precision / (recall + precision)
+        } else {
+            0.0
+        };
+        let subset = matched >= 2 && precision >= 0.8;
+        if f1 < 0.5 && recall < 0.75 && !subset {
+            continue;
+        }
+        let prefix_bonus = (have.len() >= want.len() && have[..want.len()] == want[..])
+            || (want.len() > have.len() && want[..have.len()] == have[..]);
+        // Rank mainly by recall (thread titles carry forum-category prefixes
+        // that would unfairly tank precision/F1 for the *right* thread, e.g.
+        // "VN - Ren'Py - Completed - A Night With: Spirit"), with precision as
+        // a tiebreaker and a small bonus for a title that is a prefix of the
+        // folder name or vice versa.
+        let score = recall + 0.5 * precision + if prefix_bonus { 0.1 } else { 0.0 };
+        scored.push((score, candidate));
+    }
+    // Stable, so equal scores keep search-result order (the old tie-break).
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().map(|(_, candidate)| candidate.clone()).collect()
+}
+
 
 pub fn parse_thread_page(html: &str) -> Result<ThreadInfo, String> {
     let doc = Html::parse_document(html);
@@ -64,9 +650,103 @@ pub fn parse_thread_page(html: &str) -> Result<ThreadInfo, String> {
     let title = first_text(&doc, "h1.p-title-value")
         .or_else(|| first_text(&doc, "title"))
         .ok_or_else(|| "could not find a thread title (the page layout may have changed)".to_string())?;
+    let title = limit(&sanitize(&title), MAX_TITLE_CHARS);
 
-    let version = version_from_title(&title);
+    // The starter post's own "Version:" field is set by the poster as part of
+    // the thread's structured info and is more reliable than the title
+    // bracket, which posters often forget to update. The title is only the
+    // last-resort fallback (see `fetch_thread` for the website-set version
+    // that outranks both).
+    let version = version_from_post(&doc)
+        .or_else(|| version_from_title(&title))
+        .map(|v| limit(&sanitize(&v), MAX_VERSION_CHARS));
     Ok(ThreadInfo { title, version })
+}
+
+/// The starter post's text with line breaks preserved (`<br>` and block
+/// elements become newlines), so labelled fields like `Version: 1.2` stay on
+/// their own lines instead of running into the next field.
+fn starter_post_text(doc: &Html) -> Option<String> {
+    // Most specific first: a combined selector list would return the first
+    // match in document order, which can be a lesser element (e.g. an
+    // `article.message-body` outside the starter post) when the specific
+    // ones are absent — and if the starter-post classes change, the
+    // fallbacks still find the post body.
+    for selector_str in [
+        ".message-threadStarterPost .bbWrapper",
+        ".message-threadStarterPost article",
+        ".message-threadStarterPost",
+        "article.message-body .bbWrapper",
+        "article.message-body",
+    ] {
+        let Ok(selector) = Selector::parse(selector_str) else {
+            continue;
+        };
+        let Some(element) = doc.select(&selector).next() else {
+            continue;
+        };
+        let mut out = String::new();
+        collect_text_lines(element, &mut out);
+        if !out.trim().is_empty() {
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn collect_text_lines(element: scraper::ElementRef<'_>, out: &mut String) {
+    // Document-order walk: text as-is, a newline at each <br> and at each block
+    // element (start tags suffice to put labelled fields on their own lines).
+    for node in element.descendants() {
+        match node.value() {
+            scraper::Node::Text(text) => out.push_str(&text.text),
+            scraper::Node::Element(el) => {
+                // Block starts and table/definition cells start a new line,
+                // so a labelled field rendered as a table row
+                // (`<td>Version</td><td>1.2</td>`) lands label and value on
+                // their own lines instead of running together as
+                // "Version1.2".
+                if el.name() == "br"
+                    || matches!(
+                        el.name(),
+                        "div" | "p" | "li" | "tr" | "td" | "th" | "dt" | "dd"
+                    )
+                {
+                    out.push('\n');
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The starter post's `Version:` field value, if it has one. Handles the
+/// label and value on one line (`Version: 1.2`) and on adjacent lines (a
+/// table row or definition list puts each in its own cell:
+/// `Version` / `1.2`) — the latter is how F95Zone's structured thread info
+/// renders, and missing it silently fell back to the title bracket.
+fn version_from_post(doc: &Html) -> Option<String> {
+    static VERSION_FIELD: OnceLock<Regex> = OnceLock::new();
+    static VERSION_FIELD_NEXT_LINE: OnceLock<Regex> = OnceLock::new();
+    let same_line = VERSION_FIELD.get_or_init(|| {
+        Regex::new(r"(?im)^\s*(?:Game\s+)?Version\s*:\s*(.+)$").expect("valid regex")
+    });
+    let next_line = VERSION_FIELD_NEXT_LINE.get_or_init(|| {
+        Regex::new(r"(?im)^[ \t]*(?:Game[ \t]+)?Version[ \t]*:?[ \t]*\n[ \t]*([^\n]+?)[ \t]*$")
+            .expect("valid regex")
+    });
+    let text = starter_post_text(doc)?;
+    let captured = same_line
+        .captures(&text)
+        .or_else(|| next_line.captures(&text))?
+        .get(1)?
+        .as_str()
+        .trim();
+    (!captured.is_empty()).then(|| captured.to_string())
+}
+
+fn limit(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
 }
 
 fn first_text(doc: &Html, css: &str) -> Option<String> {
@@ -84,7 +764,7 @@ fn version_from_title(title: &str) -> Option<String> {
     static LOOSE: OnceLock<Regex> = OnceLock::new();
 
     let bracketed = BRACKETED.get_or_init(|| {
-        Regex::new(r"\[\s*(v\d[^\]]*|\d+\.\d+[^\]]*)\]").unwrap()
+        Regex::new(r"\[\s*(v\d[^]]*|\d+\.\d+[^]]*)]").unwrap()
     });
     let loose = LOOSE.get_or_init(|| Regex::new(r"(?i)\bv(\d+(?:\.\d+)+)").unwrap());
 
@@ -92,4 +772,418 @@ fn version_from_title(title: &str) -> Option<String> {
         return Some(caps[1].trim().to_string());
     }
     loose.captures(title).map(|caps| caps[1].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ThreadCandidate,
+        normalize_thread_url,
+        thread_id_from_url,
+        parse_sam_version,
+        is_request_error,
+        search_was_blocked,
+        parse_search_results,
+        is_translation_request,
+        is_mod_thread_title,
+        is_mod_thread_page,
+        is_upcoming_thread,
+        ranked_thread_matches,
+        parse_thread_page,
+        Url,
+    };
+
+    /// The top-ranked match, for tests that only care about the winner.
+    fn pick_thread_match(
+        game_name: &str,
+        candidates: &[ThreadCandidate],
+    ) -> Option<ThreadCandidate> {
+        ranked_thread_matches(game_name, candidates).into_iter().next()
+    }
+
+    #[test]
+    fn accepts_f95_thread_addresses() {
+        assert!(normalize_thread_url("https://f95zone.to/threads/game.123/").is_some());
+        assert!(normalize_thread_url("f95zone.to/threads/game.123/").is_some());
+        assert!(normalize_thread_url("http://www.f95zone.to/threads/game.123/").is_some());
+    }
+
+    #[test]
+    fn search_results_parse_validate_and_match() {
+        // Shaped like the real search page: redirect-wrapped links, a page-2
+        // duplicate of the second thread, a hostile off-site result, and a
+        // translation-request thread for the same game ranked first.
+        let html = r#"
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ff95zone.to%2Fthreads%2Ftranslation-request-a-night-with-yoruichi.111%2F&amp;rut=w">[Translation Request] A Night With: Yoruichi [v1.0] [Naughty Narratives] - F95zone</a>
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ff95zone.to%2Fthreads%2Fa-night-with-yoruichi-seed-mod.555%2F&amp;rut=v">Mod - RPGM - Completed - A Night With: Yoruichi [Seed Mod] [FINAL] [Someone] - F95zone</a>
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ff95zone.to%2Fthreads%2Fupcoming-a-night-with-yoruichi-naughty-narratives.444%2F&amp;rut=u">RPGM - [Upcoming] [Naughty Narratives] A Night With: Yoruichi - F95zone</a>
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ff95zone.to%2Fthreads%2Fa-night-with-yoruichi-v1-0-naughty-narratives.247448%2F&amp;rut=x">A Night With: Yoruichi [v1.0] [Naughty Narratives] - F95zone</a>
+            <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ff95zone.to%2Fthreads%2Fa-night-with-spirit-final-naughty-narratives.223806%2Fpage-2&amp;rut=y">VN - Ren'Py - Completed - A Night With: Spirit [Final] [Naughty Narratives]</a>
+            <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fevil.example%2Fthreads%2Fa-night-with-yoruichi.1%2F&amp;rut=z">A Night With: Yoruichi fake</a>
+        "#;
+
+        let candidates = parse_search_results(html);
+        // The off-site result is rejected by canonical validation, and the
+        // translation-request, mod and upcoming results are dropped as
+        // candidates outright.
+        assert_eq!(candidates.len(), 2);
+        // Page-2 suffix is canonicalised away.
+        assert_eq!(
+            candidates[1].url,
+            "https://f95zone.to/threads/a-night-with-spirit-final-naughty-narratives.223806/"
+        );
+        // The site-name suffix is stripped from titles.
+        assert_eq!(
+            candidates[0].title,
+            "A Night With: Yoruichi [v1.0] [Naughty Narratives]"
+        );
+
+        // The right sibling game wins over the also-plausible sequel.
+        let picked = pick_thread_match("A Night With: Yoruichi", &candidates)
+            .expect("yoruichi thread should match");
+        assert!(picked.url.contains("yoruichi"), "{}", picked.url);
+        let spirit = pick_thread_match("A Night With: Spirit", &candidates)
+            .expect("spirit thread should match");
+        assert!(spirit.url.contains("spirit"), "{}", spirit.url);
+
+        // A folder-derived name much longer than the thread title still
+        // matches its (fully contained) thread title — recall alone would
+        // reject this (3 of 7 tokens), F1/subset scoring accepts it.
+        let long = pick_thread_match(
+            "A Night With: Yoruichi - Directors Cut Extended Edition",
+            &candidates,
+        )
+        .expect("long folder name should still match its thread");
+        assert!(long.url.contains("yoruichi"), "{}", long.url);
+
+        // No plausible match -> None, rather than a guess.
+        assert!(pick_thread_match("Completely Different Game", &candidates).is_none());
+        assert!(pick_thread_match("", &candidates).is_none());
+        // A "-pc" folder suffix does not block matching.
+        assert!(pick_thread_match("A Night With: Yoruichi-pc", &candidates).is_some());
+    }
+
+    #[test]
+    fn translation_request_threads_are_never_picked() {
+        let candidate = |title: &str, slug: &str| ThreadCandidate {
+            title: title.to_string(),
+            url: format!("https://f95zone.to/threads/{slug}/"),
+        };
+
+        // The marker's real-world shapes: bracketed prefix, engine-prefixed,
+        // bracketed suffix, unbracketed, and slug-only (title truncated).
+        let requests = vec![
+            candidate("[Translation Request] Ruins Seeker", "translation-request-ruins-seeker.35086"),
+            candidate("RPGM - [Translation Request] Ruins Seeker", "translation-request-ruins-seeker.35086"),
+            candidate(
+                "Ruins Seeker [kamichichi] [Full Game] [Translation Request]",
+                "ruins-seeker-kamichichi-full-game-translation-request.286685",
+            ),
+            candidate("Translation Request Ruins Seeker", "translation-request-ruins-seeker.7"),
+            candidate("Ruins Seeker", "translation-request-ruins-seeker.4"),
+        ];
+        for request in &requests {
+            assert!(
+                is_translation_request(&request.title, &request.url),
+                "not detected: {} {}",
+                request.title,
+                request.url
+            );
+        }
+
+        // With only request threads on offer there is no match at all...
+        assert!(pick_thread_match("Ruins Seeker", &requests).is_none());
+        // ...and ranked ahead of the real thread, a request still loses.
+        let game = candidate("Ruins Seeker [v1.0] [Dev]", "ruins-seeker.999");
+        let mut mixed = requests.clone();
+        mixed.push(game.clone());
+        let picked = pick_thread_match("Ruins Seeker", &mixed).expect("the game thread should win");
+        assert_eq!(picked.url, game.url);
+
+        // The marker must be adjacent: merely mentioning translation is fine.
+        assert!(!is_translation_request("Translation Club [v0.2] [Dev]", "https://f95zone.to/threads/translation-club.5/"));
+        assert!(!is_translation_request(
+            "Ruins Seeker [v1.0] [English Translation]",
+            "https://f95zone.to/threads/ruins-seeker.9/"
+        ));
+        let club = candidate("Translation Club [v0.2] [Dev]", "translation-club.5");
+        assert!(pick_thread_match("Translation Club", std::slice::from_ref(&club)).is_some());
+
+        // Case, quotes and the plural form are still the marker.
+        assert!(is_translation_request("[Translation REquest] Kei", ""));
+        assert!(is_translation_request("Subterranean \"Translation request\"", ""));
+        assert!(is_translation_request("Translation Requests - WHY?", ""));
+    }
+
+    #[test]
+    fn mod_threads_are_never_picked() {
+        // The reported case: the "Seed Of Profanity" mod thread for Unholy
+        // Maiden was suggested instead of the game thread. The mod's search
+        // title may or may not carry its "Mod -" prefix.
+        let candidate = |title: &str, slug: &str| ThreadCandidate {
+            title: title.to_string(),
+            url: format!("https://f95zone.to/threads/{slug}/"),
+        };
+        let game = candidate(
+            "RPGM - Completed - Unholy Maiden [v1.09] [Unit 03]",
+            "unholy-maiden-v1-09-unit-03.280971",
+        );
+        let prefixed_mod = candidate(
+            "Mod - RPGM - Completed - Unholy Maiden [Seed Of Profanity] [FINAL] [Dragna Studios]",
+            "unholy-maiden-seed-of-profanity-final-dragna-studios.289183",
+        );
+        let bare_mod = candidate(
+            "Unholy Maiden [Seed Of Profanity] [FINAL] [Dragna Studios]",
+            "unholy-maiden-seed-of-profanity-final-dragna-studios.289183",
+        );
+
+        // Prefixed mod titles are excluded outright...
+        assert!(is_mod_thread_title(&prefixed_mod.title));
+        assert!(pick_thread_match("Unholy Maiden", std::slice::from_ref(&prefixed_mod)).is_none());
+        let picked = pick_thread_match("Unholy Maiden", &[prefixed_mod.clone(), game.clone()])
+            .expect("the game thread should win");
+        assert_eq!(picked.url, game.url);
+
+        // ...but a prefix-less search title hides the type (after bracket
+        // stripping it even outranks the prefixed real thread), which is
+        // why `fetch_thread_link` verifies by fetching the page and falls
+        // through to the next ranked candidate.
+        assert!(!is_mod_thread_title(&bare_mod.title));
+        let ranked = ranked_thread_matches("Unholy Maiden", &[bare_mod.clone(), game.clone()]);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].url, bare_mod.url);
+        assert_eq!(ranked[1].url, game.url);
+
+        // On the fetched page itself the type cannot hide: the mod template
+        // carries a "Modder:" field (game threads carry "Developer:").
+        let mod_html = r#"
+            <html><body>
+            <h1 class="p-title-value">Unholy Maiden [Seed Of Profanity] [FINAL] [Dragna Studios]</h1>
+            <article class="message message-threadStarterPost"><div class="bbWrapper">
+            <b>Game/Creator:</b> Unit 03<br>
+            <b>Modder:</b> Dragna Studios<br>
+            <b>Mod Version:</b> FINAL [2.4]<br>
+            </div></article>
+            </body></html>
+        "#;
+        assert!(is_mod_thread_page(&bare_mod.title, mod_html));
+
+        // A "Mod" prefix label in the heading is likewise a mod thread.
+        let labelled_html = r#"
+            <html><body>
+            <h1 class="p-title-value"><span class="label label--green">Mod</span> Unholy Maiden [Seed Of Profanity]</h1>
+            <article class="message message-threadStarterPost"><div class="bbWrapper">A mod.</div></article>
+            </body></html>
+        "#;
+        assert!(is_mod_thread_page(&bare_mod.title, labelled_html));
+
+        // A game thread page is neither: no label, "Developer:" not "Modder:".
+        let game_html = r#"
+            <html><body>
+            <h1 class="p-title-value">Unholy Maiden [v1.09] [Unit 03]</h1>
+            <article class="message message-threadStarterPost"><div class="bbWrapper">
+            <b>Developer:</b> Unit 03<br>
+            <b>Version</b>: 1.09<br>
+            </div></article>
+            </body></html>
+        "#;
+        assert!(!is_mod_thread_page(&game.title, game_html));
+
+        // The separator matters: a game merely starting with "Mod" is safe.
+        assert!(!is_mod_thread_title("Mod Squad [v0.1] [Dev]"));
+        assert!(!is_mod_thread_title(&game.title));
+    }
+
+    #[test]
+    fn upcoming_threads_are_never_picked() {
+        // The reported case: the Feb-2024 "[Upcoming]" announcement thread
+        // for Unholy Maiden was suggested instead of the released game's
+        // thread (Dec 2025). Bracket-stripped, both titles are just
+        // "Unholy Maiden"; the announcement's long discussion ranks it
+        // highly in search.
+        let candidate = |title: &str, slug: &str| ThreadCandidate {
+            title: title.to_string(),
+            url: format!("https://f95zone.to/threads/{slug}/"),
+        };
+        let game = candidate(
+            "RPGM - Completed - Unholy Maiden [v1.09] [Unit 03]",
+            "unholy-maiden-v1-09-unit-03.280971",
+        );
+        let upcoming = candidate(
+            "RPGM - [Upcoming] [Unit 03] Unholy Maiden",
+            "upcoming-unit-03-unholy-maiden.191572",
+        );
+
+        // The marker in its real shapes: bracketed in the search title,
+        // bracketed in the fetched heading, leading unbracketed, slug-only.
+        assert!(is_upcoming_thread(&upcoming.title, &upcoming.url));
+        assert!(is_upcoming_thread("[Upcoming] [Unit 03] Unholy Maiden", &upcoming.url));
+        assert!(is_upcoming_thread("Upcoming Unholy Maiden", "https://f95zone.to/threads/unholy-maiden.1/"));
+        assert!(is_upcoming_thread("Unholy Maiden", &upcoming.url));
+
+        // Never picked, ahead of the real thread or alone...
+        assert!(pick_thread_match("Unholy Maiden", std::slice::from_ref(&upcoming)).is_none());
+        let picked = pick_thread_match("Unholy Maiden", &[upcoming.clone(), game.clone()])
+            .expect("the released game thread should win");
+        assert_eq!(picked.url, game.url);
+
+        // ...and never fetched as a game thread either (its heading keeps
+        // the [Upcoming] bracket, and the slug keeps the marker).
+        let fetched_title = "[Upcoming] [Unit 03] Unholy Maiden";
+        assert!(is_upcoming_thread(fetched_title, &upcoming.url));
+
+        // The word elsewhere in a released game's name is not the marker.
+        assert!(!is_upcoming_thread(&game.title, &game.url));
+        assert!(!is_upcoming_thread(
+            "The Upcoming [v1.0] [Dev]",
+            "https://f95zone.to/threads/the-upcoming.7/"
+        ));
+    }
+
+    #[test]
+    fn sam_version_comes_from_the_website_checker() {
+        // Shape verified against the live endpoint.
+        let body = r#"{"status":"ok","msg":{"1697":"v1.49.2","247448":"v1.0"}}"#;
+        assert_eq!(parse_sam_version(body, 1697).as_deref(), Some("v1.49.2"));
+        assert_eq!(parse_sam_version(body, 247448).as_deref(), Some("v1.0"));
+        // Untracked id, the "Unknown" sentinel, error status and garbage all
+        // mean "no website-set version" (caller falls back to the page).
+        assert_eq!(parse_sam_version(body, 999), None);
+        assert_eq!(
+            parse_sam_version(r#"{"status":"ok","msg":{"5":"Unknown"}}"#, 5),
+            None
+        );
+        assert_eq!(
+            parse_sam_version(r#"{"status":"error","msg":"nope"}"#, 5),
+            None
+        );
+        assert_eq!(parse_sam_version("not json", 5), None);
+        assert_eq!(parse_sam_version(r#"{"status":"ok","msg":{"5":""}}"#, 5), None);
+    }
+
+    #[test]
+    fn thread_id_comes_from_the_url_slug() {
+        let cases = [
+            ("https://f95zone.to/threads/some-game-v1-0-dev.247448/", Some(247448)),
+            ("https://www.f95zone.to/threads/some-game.1697/page-2", Some(1697)),
+            ("https://f95zone.to/threads/no-id-here/", None),
+            ("https://f95zone.to/forums/games.2/", Some(2)),
+        ];
+        for (raw, expected) in cases {
+            let url = Url::parse(raw).unwrap();
+            assert_eq!(thread_id_from_url(&url), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn post_version_field_beats_the_title_bracket() {
+        // Title says v9.9 (stale); the starter post's Version field says 1.2.3.
+        let html = r#"
+            <html><head><title>Some Game [v9.9] [Dev] | F95zone</title></head><body>
+            <h1 class="p-title-value">Some Game [v9.9] [Dev]</h1>
+            <article class="message message-threadStarterPost"><div class="bbWrapper">
+            <b>Overview:</b><br>A game.<br>
+            <b>Version</b>: 1.2.3<br>
+            <b>OS</b>: Windows<br>
+            </div></article>
+            </body></html>
+        "#;
+        let info = parse_thread_page(html).unwrap();
+        assert_eq!(info.version.as_deref(), Some("1.2.3"));
+        assert!(info.title.contains("Some Game"));
+
+        // Without a Version field in the post, the title bracket is the fallback.
+        let html = r#"
+            <html><body>
+            <h1 class="p-title-value">Other Game [v0.6] [Dev]</h1>
+            <article class="message message-threadStarterPost"><div class="bbWrapper">No version field here.</div></article>
+            </body></html>
+        "#;
+        let info = parse_thread_page(html).unwrap();
+        assert_eq!(info.version.as_deref(), Some("v0.6"));
+
+        // Structured thread info rendered as a table: label and value are
+        // separate cells (each on its own collected line), with no colon.
+        let html = r#"
+            <html><body>
+            <h1 class="p-title-value">Table Game [v9.9] [Dev]</h1>
+            <article class="message message-threadStarterPost"><div class="bbWrapper">
+            <table><tbody>
+            <tr><td>Developer</td><td>Someone</td></tr>
+            <tr><td>Version</td><td>2.0.0</td></tr>
+            <tr><td>OS</td><td>Windows</td></tr>
+            </tbody></table>
+            </div></article>
+            </body></html>
+        "#;
+        let info = parse_thread_page(html).unwrap();
+        assert_eq!(info.version.as_deref(), Some("2.0.0"));
+
+        // Label and value on adjacent lines (no colon at all).
+        let html = r#"
+            <html><body>
+            <h1 class="p-title-value">Lines Game [v9.9] [Dev]</h1>
+            <article class="message message-threadStarterPost"><div class="bbWrapper">
+            <b>Version</b><br>3.1<br>
+            </div></article>
+            </body></html>
+        "#;
+        let info = parse_thread_page(html).unwrap();
+        assert_eq!(info.version.as_deref(), Some("3.1"));
+    }
+
+    #[test]
+    fn request_errors_are_distinguished_from_assessed_pages() {
+        // Transport/status failures: worth surfacing when no candidate
+        // could be verified (rate limits land here).
+        for error in [
+            "request failed: error sending request: operation timed out",
+            "HTTP 403 Forbidden",
+            "HTTP 429 Too Many Requests",
+            "HTTP 503 Service Unavailable",
+            "could not read page: error decoding response body",
+            "The page is not an HTML page",
+        ] {
+            assert!(is_request_error(error), "{error}");
+        }
+        // Pages that were fetched and assessed: the finder working as
+        // designed, so the generic no-match message stays appropriate.
+        for error in [
+            "That thread is a mod, not a game thread",
+            "That thread is a translation request, not a game thread",
+            "That thread is upcoming (unreleased), not a game thread",
+            "could not find a thread title (the page layout may have changed)",
+            "The thread URL must be an https://f95zone.to/threads/ address",
+        ] {
+            assert!(!is_request_error(error), "{error}");
+        }
+    }
+
+    #[test]
+    fn duckduckgo_bot_check_page_is_detected() {
+        assert!(search_was_blocked(
+            r#"<div class="anomaly-modal">Unfortunately, bots use DuckDuckGo too.</div>"#
+        ));
+        // A normal results page (even one mentioning "anomaly" in a title)
+        // is not the bot-check page.
+        assert!(!search_was_blocked(
+            r#"<a class="result__a" href="...">Anomaly Game [v1.0] - F95zone</a>"#
+        ));
+        assert!(!search_was_blocked("<html><body>No results</body></html>"));
+    }
+
+    #[test]
+    fn rejects_lookalikes_and_dangerous_schemes() {
+        for bad in [
+            "https://f95zone.to.evil.com/threads/x",
+            "https://f95zone.to@evil.com/threads/x",
+            "https://evil.com/threads/x",
+            "https://f95zone.to/login",
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            "",
+        ] {
+            assert!(normalize_thread_url(bad).is_none(), "accepted: {bad}");
+        }
+    }
 }

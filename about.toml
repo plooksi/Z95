@@ -1,0 +1,21 @@
+# cargo-about configuration for generating the license listing shown in
+# Settings > Licenses (assets/licenses.json, embedded at build time).
+# Regenerate after dependency changes with:
+#   cargo install --locked --features cli cargo-about
+#   cargo about generate --format json -o assets/licenses.json --locked
+accepted = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "GPL-3.0-or-later",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Zlib",
+]

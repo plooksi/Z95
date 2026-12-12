@@ -1,0 +1,985 @@
+//! Application state and logic: everything that is not drawing.
+//!
+//! `App` owns the library, the background worker, settings/window state and
+//! the transient UI state (selection, edit buffers, onboarding and licenses
+//! page state). This module implements the commands the UI asks for (check a
+//! game, save an edit, confirm a found link, …), polls the worker and the
+//! operating system, and hosts the `eframe::App` lifecycle. All rendering
+//! lives in the `ui` module; the `eframe::App::ui` hook here just hands the
+//! frame to `ui::shell`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32};
+
+use crate::model::{counted, now_unix, Game, Library, ScanReport};
+use crate::settings::{Settings, ThemeChoice, WindowState};
+use crate::theme::{self, Mode};
+use crate::widgets::Severity;
+use crate::worker::{CheckKind, CheckOutcome, CheckRequest, Worker};
+use crate::{f95, system};
+
+/// How often watched folders are checked for renames, new folders and removals.
+const FOLDER_CHECK: Duration = Duration::from_secs(5);
+
+/// How often Windows settings (accent colour, registry theme fallback) are re-read.
+const SYSTEM_POLL: Duration = Duration::from_secs(2);
+
+/// How long a toast notification stays up before it dismisses itself.
+const TOAST_DURATION: Duration = Duration::from_secs(5);
+
+/// A transient notification hovering at the top of the window (see
+/// `ui::show_toast`). Every user-facing notification (`App::notify`) uses
+/// this overlay form, so feedback never pushes the page content around.
+#[derive(Clone)]
+pub(crate) struct ToastState {
+    pub(crate) severity: Severity,
+    pub(crate) message: String,
+    pub(crate) expires: Instant,
+}
+
+impl ToastState {
+    /// Fraction of the toast's lifetime remaining at `now` (1 = just shown,
+    /// 0 = expired), for its draining bottom-edge bar.
+    pub(crate) fn remaining_fraction(&self, now: Instant) -> f32 {
+        (self.expires.saturating_duration_since(now).as_secs_f32()
+            / TOAST_DURATION.as_secs_f32())
+        .clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DetailAction {
+    Save,
+    Check,
+    FindLink,
+    ConfirmLink,
+    RejectLink,
+    ConfirmVersion,
+    Open,
+    Forget,
+    Close,
+}
+
+/// Buffers for the details pane's editable fields, copied from the selected
+/// game on selection and written back on Save — and flushed first when a
+/// Confirm-link / Confirm-version action commits its own field, so edits
+/// typed alongside are never silently stranded in the buffers.
+#[derive(Default)]
+pub(crate) struct EditBuffers {
+    pub(crate) name: String,
+    pub(crate) url: String,
+    pub(crate) version: String,
+}
+
+/// State of the full-screen version-confirmation onboarding page. Opened at
+/// launch when unconfirmed, never-asked games exist, and reopenable from
+/// Settings for games discovered since. Leaving it unfinished — via the
+/// page's "Not now", or by closing the app — simply defers the remaining
+/// games to the next launch; only confirming or skipping (per game, or
+/// "Skip all") changes their persisted state.
+#[derive(Default)]
+pub(crate) struct OnboardingState {
+    pub(crate) open: bool,
+    /// How many games have been confirmed/skipped on the current page showing,
+    /// for the progress bar (total = answered + remaining).
+    pub(crate) answered: usize,
+    /// Which game the onboarding form buffers currently belong to (they are
+    /// reset whenever the current onboarding game changes).
+    pub(crate) current: Option<u64>,
+    pub(crate) version: String,
+    pub(crate) url: String,
+}
+
+/// State of the dependency-licenses list in Settings. The filter result is
+/// cached and recomputed only when the query changes — the list is
+/// virtualized, and filtering every crate per frame was its own lag source.
+#[derive(Default)]
+pub(crate) struct LicensesState {
+    pub(crate) query: String,
+    /// Cached filter result for `query` (indices into the embedded crate list).
+    pub(crate) filter_cache: Option<String>,
+    pub(crate) filtered: Vec<usize>,
+    /// Crate currently open in the licenses list (at most one at a time),
+    /// expanded in place below its row.
+    pub(crate) selected: Option<usize>,
+    /// The crate that was open before the current one, still animating closed
+    /// while the new one opens (cross-animation), cleared once fully closed.
+    pub(crate) prev_open: Option<usize>,
+    /// Measured detail heights per crate (keyed by crate index and list width),
+    /// for animating the expansion to the right height without laying the
+    /// detail out twice.
+    pub(crate) detail_heights: HashMap<(usize, u32), f32>,
+}
+
+/// The whole application state. Fields are `pub(crate)`: the `ui` module
+/// renders from (and asks logic in this module to act on) this state.
+pub(crate) struct App {
+    pub(crate) library: Library,
+    pub(crate) worker: Worker,
+    /// Checks sent to the worker that have not come back yet.
+    pub(crate) pending: usize,
+    /// Failed checks in the current batch, reported once the batch finishes.
+    pub(crate) batch_failed: usize,
+    /// Games whose thread checks finished since the last batch summary.
+    /// The summary's update count is scoped to these, so checking one
+    /// up-to-date game does not toast about another game's update.
+    pub(crate) checked_since_summary: Vec<u64>,
+    pub(crate) settings: Settings,
+    pub(crate) window: WindowState,
+    pub(crate) system_dark: bool,
+    /// The light or dark mode in use, resolved from the theme setting.
+    pub(crate) mode: Mode,
+    /// The Windows accent colour, when one can be read.
+    pub(crate) accent: Option<Color32>,
+    pub(crate) system_checked: Option<Instant>,
+    pub(crate) folders_checked: Option<Instant>,
+    /// The (mode, accent) combination the visuals were last applied for.
+    pub(crate) applied: Option<(Mode, Color32)>,
+    /// Clear colour for the window: always the opaque page colour, so resizes and
+    /// maximises never flash a wrong-coloured frame.
+    pub(crate) clear: [f32; 4],
+    /// Row the pointer was over last frame, used to paint its hover fill this frame
+    /// (a row's rect is only known after it has been laid out).
+    pub(crate) row_hover: Option<u64>,
+    pub(crate) settings_open: bool,
+    pub(crate) onboarding: OnboardingState,
+    pub(crate) licenses: LicensesState,
+    /// None means "All games".
+    pub(crate) selected_folder: Option<PathBuf>,
+    pub(crate) selected: Option<u64>,
+    pub(crate) edit: EditBuffers,
+    pub(crate) search: String,
+    pub(crate) toast: Option<ToastState>,
+    /// Whether the updates-available table above the game list is collapsed
+    /// to just its heading (session state, toggled by clicking the heading).
+    pub(crate) updates_collapsed: bool,
+}
+
+/// Games the onboarding prompt still needs to ask about: version not confirmed
+/// and not previously skipped (a skipped game is never asked again). In library
+/// order, so the prompt works through them alphabetically.
+pub(crate) fn onboarding_candidates(games: &[Game]) -> Vec<u64> {
+    games
+        .iter()
+        .filter(|g| !g.version_confirmed && !g.onboarding_skipped)
+        .map(|g| g.id)
+        .collect()
+}
+
+/// Resolves the theme setting to a light or dark mode.
+fn mode_for(theme: ThemeChoice, system_dark: bool) -> Mode {
+    let dark = match theme {
+        ThemeChoice::System => system_dark,
+        ThemeChoice::Light => false,
+        ThemeChoice::Dark => true,
+    };
+    if dark {
+        Mode::Dark
+    } else {
+        Mode::Light
+    }
+}
+
+impl App {
+    pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        theme::install_fonts(&cc.egui_ctx);
+        // The window frame is custom-drawn, so egui must not try to sync a native
+        // window theme (title bar colours) behind the app's back.
+        cc.egui_ctx
+            .options_mut(|options| options.sync_window_theme = false);
+
+        let settings = Settings::load();
+        let system_dark = system::apps_use_dark();
+        let mode = mode_for(settings.theme, system_dark);
+
+        let mut app = Self {
+            library: Library::load(),
+            worker: Worker::spawn(cc.egui_ctx.clone()),
+            pending: 0,
+            batch_failed: 0,
+            checked_since_summary: Vec::new(),
+            settings,
+            window: WindowState::load(),
+            system_dark,
+            mode,
+            accent: system::accent_color(),
+            system_checked: Some(Instant::now()),
+            folders_checked: Some(Instant::now()),
+            applied: None,
+            clear: [0.0; 4],
+            row_hover: None,
+            onboarding: OnboardingState::default(),
+            licenses: LicensesState::default(),
+            settings_open: false,
+            selected_folder: None,
+            selected: None,
+            edit: EditBuffers::default(),
+            search: String::new(),
+            toast: None,
+            updates_collapsed: false,
+        };
+        // Picks up folders renamed or added while the app was closed.
+        app.sync_folders();
+        // Ask once about every game whose version was never confirmed or skipped.
+        if !onboarding_candidates(&app.library.games).is_empty() {
+            app.onboarding.open = true;
+        }
+        app
+    }
+
+    /// The accent colour in use: the Windows accent when enabled and available, else F95 red.
+    fn effective_accent(&self) -> Color32 {
+        match (self.settings.use_accent, self.accent) {
+            (true, Some(colour)) => colour,
+            _ => theme::f95_red(),
+        }
+    }
+
+    /// Re-reads the Windows accent colour at a slow cadence, follows system light/dark
+    /// (from egui's reported system theme when available, else the registry), and
+    /// resolves the mode in use.
+    fn refresh_system(&mut self, ctx: &egui::Context) {
+        // egui/winit reports the system theme every frame; prefer it so following the
+        // system reacts immediately, and fall back to polling the registry.
+        let reported = ctx.input(|i| i.raw.system_theme);
+        if let Some(theme) = reported {
+            self.system_dark = theme == egui::Theme::Dark;
+        }
+
+        let due = self
+            .system_checked
+            .map_or(true, |t| t.elapsed() >= SYSTEM_POLL);
+        if due {
+            self.system_checked = Some(Instant::now());
+            self.accent = system::accent_color();
+            if reported.is_none() {
+                self.system_dark = system::apps_use_dark();
+            }
+        }
+
+        self.mode = mode_for(self.settings.theme, self.system_dark);
+    }
+
+    /// Applies visuals for the current mode and accent. The clear colour matches the
+    /// page colour, so an opaque window never flashes on resize.
+    fn apply_theme(&mut self, ctx: &egui::Context, accent: Color32) {
+        theme::apply(ctx, self.mode, accent);
+        self.clear = theme::palette(self.mode, accent)
+            .layer
+            .to_normalized_gamma_f32();
+    }
+
+    /// Records the window placement while it is normal (not maximised or minimised).
+    fn capture_window(&mut self, ctx: &egui::Context) {
+        let (outer, inner, maximized, minimized) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                v.outer_rect,
+                v.inner_rect,
+                v.maximized.unwrap_or(false),
+                v.minimized.unwrap_or(false),
+            )
+        });
+
+        self.window.maximized = maximized;
+        if maximized || minimized {
+            return;
+        }
+        if let Some(rect) = inner {
+            self.window.width = rect.width();
+            self.window.height = rect.height();
+        }
+        if let Some(rect) = outer {
+            self.window.x = Some(rect.min.x);
+            self.window.y = Some(rect.min.y);
+        }
+    }
+
+    /// Shows a transient notification. All notifications go through the
+    /// toast overlay (`ui::show_toast`): it hovers at the top of the window
+    /// and dismisses itself after `TOAST_DURATION`, so feedback never
+    /// pushes the page content (and the game list) around as an in-flow
+    /// banner used to.
+    ///
+    /// Notification policy — keep new outcomes consistent with it:
+    /// - Multi-game/batch completions and library-wide reports (scan
+    ///   results, batch-check summaries): toast, once, at completion.
+    /// - Single-game failures: set `game.error` (row status, details-pane
+    ///   and onboarding-form text) instead of toasting — the toast would
+    ///   only duplicate it and then vanish.
+    /// - Single-game completions: toast only when the result isn't
+    ///   otherwise visible where the user is looking (a save, a confirmed
+    ///   link/version in the persistent details pane, a found-link
+    ///   suggestion). Stay silent when the UI change itself is the
+    ///   feedback (selection, theme/accent, wizard progression in
+    ///   onboarding, an external app opening).
+    /// - Form validation failures: both — toast here and `game.error`, so
+    ///   the reason persists in the form after the toast fades (see
+    ///   `save_edit`).
+    pub(crate) fn notify(&mut self, severity: Severity, message: impl Into<String>) {
+        self.notify_toast(severity, message);
+    }
+
+    pub(crate) fn notify_toast(&mut self, severity: Severity, message: impl Into<String>) {
+        self.toast = Some(ToastState {
+            severity,
+            message: message.into(),
+            expires: Instant::now() + TOAST_DURATION,
+        });
+    }
+
+    pub(crate) fn persist(&mut self) {
+        if let Err(e) = self.library.save() {
+            self.notify(Severity::Error, format!("Could not save library: {e}"));
+        }
+    }
+
+    pub(crate) fn save_settings(&mut self) {
+        if let Err(e) = self.settings.save() {
+            self.notify(Severity::Error, format!("Could not save settings: {e}"));
+        }
+    }
+
+    /// Scans the watched folders and tells the user about renames and new games. A renamed
+    /// folder updates its existing entry rather than adding a new one.
+    fn sync_folders(&mut self) -> ScanReport {
+        let report = self.library.scan();
+
+        // A game that was just removed (its folder no longer exists) can't stay selected.
+        if let Some(id) = self.selected {
+            if !self.library.games.iter().any(|g| g.id == id) {
+                self.selected = None;
+            }
+        }
+
+        if report.changed() {
+            let mut parts: Vec<String> = report
+                .renamed
+                .iter()
+                .map(|(old, new)| format!("Renamed \"{old}\" to \"{new}\""))
+                .collect();
+            if report.added > 0 {
+                parts.push(format!(
+                    "Found new {}",
+                    counted(report.added, "game folder", "game folders")
+                ));
+            }
+            if !report.removed.is_empty() {
+                let names = report.removed.join(", ");
+                parts.push(format!(
+                    "Removed {} whose folders no longer exist: {names}",
+                    counted(report.removed.len(), "game", "games")
+                ));
+            }
+            self.notify(Severity::Info, parts.join(". "));
+            self.persist();
+        }
+        report
+    }
+
+    pub(crate) fn add_folder(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a folder that contains your game folders")
+            .pick_folder()
+        else {
+            return;
+        };
+
+        let report = self.library.add_folder(path);
+        self.notify(
+            Severity::Success,
+            format!(
+                "Folder added. {} found.",
+                counted(report.added, "new game", "new games")
+            ),
+        );
+        self.persist();
+    }
+
+    pub(crate) fn rescan(&mut self) {
+        let report = self.sync_folders();
+        if !report.changed() {
+            self.notify(Severity::Info, "No changes found in the watched folders");
+        }
+    }
+
+    pub(crate) fn select(&mut self, id: u64) {
+        self.selected = Some(id);
+        if let Some(game) = self.library.games.iter().find(|g| g.id == id) {
+            self.edit.name = game.name.clone();
+            self.edit.url = game.thread_url.clone();
+            self.edit.version = game.installed_version.clone();
+        }
+    }
+
+    /// Shared submit tail of `check_game` / `find_thread_link`: queue the
+    /// request and count it pending. Callers validate first and set their
+    /// busy flag (`busy` / `finding_link`) and clear `error` on the game —
+    /// that needs the borrow they already hold, so it stays with them.
+    /// Always returns true (the request was queued); callers return it.
+    fn submit_check(&mut self, id: u64, kind: CheckKind) -> bool {
+        self.worker.submit(CheckRequest { id, kind });
+        self.pending += 1;
+        true
+    }
+
+    pub(crate) fn check_game(&mut self, id: u64) -> bool {
+        let url = {
+            let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+                return false;
+            };
+            if game.busy {
+                return false;
+            }
+            if game.thread_url.is_empty() {
+                game.error = Some("Set an F95Zone thread URL first".into());
+                return false;
+            }
+            // Check the stored address again, in case the library file was edited by hand.
+            let Some(url) = f95::normalize_thread_url(&game.thread_url) else {
+                game.error = Some("The thread URL must be an F95Zone thread address".into());
+                return false;
+            };
+            // A game whose onboarding prompt was skipped is not fetched at all until
+            // its version is manually added and confirmed.
+            if game.fetch_paused() {
+                game.error = Some(
+                    "Checks are paused for this game until its installed version is added and confirmed"
+                        .into(),
+                );
+                return false;
+            }
+
+            game.busy = true;
+            game.error = None;
+            url
+        };
+
+        self.submit_check(id, CheckKind::Thread { url })
+    }
+
+    /// Searches for this game's F95Zone thread by name and, on a confident
+    /// match, fills in its thread URL (see `poll_results`). Returns false when
+    /// a search is already running for the game or it has no usable name.
+    pub(crate) fn find_thread_link(&mut self, id: u64, name: &str) -> bool {
+        let name = name.trim();
+        {
+            let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+                return false;
+            };
+            if game.busy || game.finding_link {
+                return false;
+            }
+            if name.is_empty() {
+                game.error = Some("Give the game a name first, then their thread can be searched for".into());
+                return false;
+            }
+            game.finding_link = true;
+            game.error = None;
+        }
+        self.submit_check(
+            id,
+            CheckKind::FindThread {
+                name: name.to_string(),
+            },
+        )
+    }
+
+    /// Accepts a suggested thread link for `id`: takes the pending
+    /// suggestion, revalidates it as a canonical F95Zone thread (the finder
+    /// already validated it; revalidate anyway before it touches the
+    /// library), and stores it as the game's thread link, clearing any
+    /// stale error. Returns the accepted (normalized) URL so callers can
+    /// sync their form buffer. Returns `None` — storing nothing — when
+    /// there is no complete suggestion or it fails revalidation; either
+    /// way the pending suggestion is consumed. Persistence stays with the
+    /// caller: the details pane notifies before saving, so a failed save
+    /// can replace that notification with the error.
+    pub(crate) fn accept_found_link(&mut self, id: u64) -> Option<String> {
+        let game = self.library.games.iter_mut().find(|g| g.id == id)?;
+        let (Some(url), Some(title)) = (
+            game.pending_thread_url.take(),
+            game.pending_thread_title.take(),
+        ) else {
+            return None;
+        };
+        let url = f95::normalize_thread_url(&url)?;
+        game.thread_url = url.clone();
+        game.thread_title = title;
+        game.error = None;
+        Some(url)
+    }
+
+    /// Stores the suggested thread link the user confirmed in the details
+    /// pane, syncing the edit buffer and notifying.
+    fn confirm_found_link(&mut self, id: u64) {
+        let Some(url) = self.accept_found_link(id) else {
+            return;
+        };
+        if self.selected == Some(id) {
+            self.edit.url = url;
+        }
+        let name = self
+            .library
+            .games
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        self.notify(
+            Severity::Success,
+            format!("Thread link saved for {name}"),
+        );
+        self.persist();
+    }
+
+    /// Drops a suggested thread link the user rejected. Nothing was stored.
+    pub(crate) fn reject_found_link(&mut self, id: u64) {
+        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+            game.pending_thread_url = None;
+            game.pending_thread_title = None;
+        }
+    }
+
+    /// Games a batch fetch may be sent for right now: version confirmed, has a
+    /// thread URL, not already being checked, and not paused by a skipped
+    /// onboarding prompt (redundant given confirmed, kept as a safety net).
+    /// Only confirmed entries are ever fetched in a batch.
+    fn fetchable(games: &[Game]) -> Vec<u64> {
+        games
+            .iter()
+            .filter(|g| {
+                g.version_confirmed && !g.thread_url.is_empty() && !g.busy && !g.fetch_paused()
+            })
+            .map(|g| g.id)
+            .collect()
+    }
+
+    /// Sends checks for every fetchable (confirmed) game. Returns how many were sent.
+    fn submit_confirmed_checks(&mut self) -> usize {
+        let ids = Self::fetchable(&self.library.games);
+        let count = ids.len();
+        for id in &ids {
+            self.check_game(*id);
+        }
+        count
+    }
+
+    /// The one batch fetch: games whose installed version has been confirmed —
+    /// the ones an update comparison can be trusted for. (There used to be a
+    /// separate "Check all" button doing exactly this once batch fetching was
+    /// made confirmed-only; it was removed as redundant.)
+    pub(crate) fn check_confirmed(&mut self) {
+        // No "Checking…" banner on success: the Check confirmed button
+        // itself shows the loading state while checks are in flight, and
+        // the batch summary arrives as a toast when they finish.
+        if self.submit_confirmed_checks() == 0 {
+            self.notify(
+                Severity::Info,
+                "No confirmed games to check. Confirm a game's installed version first.",
+            );
+        }
+    }
+
+    /// Writes the details pane's buffers (name, thread URL, installed
+    /// version) to the game. Returns false — without changing anything —
+    /// when the typed URL is not an F95Zone thread address, so callers
+    /// chaining another action (confirming a link/version) can abort.
+    fn save_edit(&mut self, id: u64) -> bool {
+        let raw_url = self.edit.url.trim().to_string();
+        let url = if raw_url.is_empty() {
+            String::new()
+        } else {
+            match f95::normalize_thread_url(&raw_url) {
+                Some(u) => u,
+                None => {
+                    let message = "That doesn't look like an F95Zone thread URL (https://f95zone.to/threads/...)";
+                    // Persist the error on the game as well as toasting it:
+                    // the toast fades in 5s, the details pane keeps showing
+                    // why the save was refused until the URL is fixed.
+                    if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+                        game.error = Some(message.into());
+                    }
+                    self.notify(Severity::Error, message);
+                    return false;
+                }
+            }
+        };
+
+        let name = self.edit.name.trim().to_string();
+        let version = self.edit.version.trim().to_string();
+
+        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+            if !name.is_empty() {
+                game.name = name;
+            }
+            if url != game.thread_url {
+                // The newly saved address supersedes any error about the
+                // old one (a failed check against it, or the invalid-URL
+                // error above from a previous save attempt).
+                game.error = None;
+            }
+            game.thread_url = url;
+            // A manually entered (changed) version counts as confirmed;
+            // clearing it does not. An unchanged version keeps its
+            // confirmed state, and confirming ends any onboarding-skip
+            // pause — `set_installed_version` owns that rule.
+            let confirmed = if version == game.installed_version {
+                game.version_confirmed
+            } else {
+                !version.is_empty()
+            };
+            game.set_installed_version(version, confirmed);
+        }
+
+        self.notify(Severity::Success, "Changes saved");
+        self.persist();
+        true
+    }
+
+    /// Confirms the version currently shown in the details pane (guessed or typed).
+    fn confirm_version(&mut self, id: u64) {
+        let version = self.edit.version.trim().to_string();
+        if version.is_empty() {
+            self.notify(Severity::Warning, "Enter the installed version before confirming it");
+            return;
+        }
+
+        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+            game.set_installed_version(version, true);
+        }
+
+        self.notify(Severity::Success, "Installed version confirmed");
+        self.persist();
+    }
+
+    pub(crate) fn open_game_page(&mut self, id: u64) {
+        let Some(url) = self
+            .library
+            .games
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.thread_url.clone())
+        else {
+            return;
+        };
+        // Only ever open a validated F95Zone address, never anything else from the library file.
+        let Some(safe) = f95::normalize_thread_url(&url) else {
+            self.notify(
+                Severity::Error,
+                "The saved thread address is not an F95Zone thread, so it was not opened",
+            );
+            return;
+        };
+        if let Err(e) = open::that(&safe) {
+            self.notify(Severity::Error, format!("Could not open the game page: {e}"));
+        }
+    }
+
+    pub(crate) fn handle_detail(&mut self, id: u64, action: DetailAction) {
+        match action {
+            DetailAction::Save => {
+                self.save_edit(id);
+            }
+            // Confirming a suggestion/version must not strand other edits
+            // still sitting in the pane's buffers (a rename or a version
+            // typed alongside): flush them first, aborting if the typed
+            // URL is invalid.
+            DetailAction::ConfirmVersion => {
+                if self.save_edit(id) {
+                    self.confirm_version(id);
+                }
+            }
+            DetailAction::Check => {
+                self.check_game(id);
+            }
+            DetailAction::ConfirmLink => {
+                if self.save_edit(id) {
+                    self.confirm_found_link(id);
+                }
+            }
+            DetailAction::RejectLink => self.reject_found_link(id),
+            DetailAction::FindLink => {
+                // Search by the name as currently typed in the details pane if
+                // there is one, else by the saved name.
+                let typed = self.edit.name.trim().to_string();
+                let name = if typed.is_empty() {
+                    self.library
+                        .games
+                        .iter()
+                        .find(|g| g.id == id)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_default()
+                } else {
+                    typed
+                };
+                self.find_thread_link(id, &name);
+            }
+            DetailAction::Open => {
+                if let Some(game) = self.library.games.iter().find(|g| g.id == id) {
+                    if !game.folder.is_dir() {
+                        self.notify(Severity::Error, "That folder can't be found");
+                    } else if let Err(e) = open::that(&game.folder) {
+                        self.notify(Severity::Error, format!("Could not open folder: {e}"));
+                    }
+                }
+            }
+            DetailAction::Forget => {
+                self.library.forget_game(id);
+                self.selected = None;
+                self.notify(Severity::Info, "Game removed from the library");
+                self.persist();
+            }
+            DetailAction::Close => self.selected = None,
+        }
+    }
+
+    /// Applies results the background worker has finished since the last frame.
+    /// Thread checks and thread-link searches share the worker; link finds are
+    /// reported on their own and do not count towards a checking batch.
+    fn poll_results(&mut self) {
+        let mut thread_finished = 0;
+        let mut found_count = 0;
+
+        while let Some(resp) = self.worker.try_recv() {
+            self.pending = self.pending.saturating_sub(1);
+            let id = resp.id;
+
+            let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+                continue;
+            };
+            let was_finding = game.finding_link;
+            game.busy = false;
+            game.finding_link = false;
+
+            match resp.result {
+                Ok(CheckOutcome::Thread(info)) => {
+                    thread_finished += 1;
+                    self.checked_since_summary.push(id);
+                    game.thread_title = info.title;
+                    game.last_checked = Some(now_unix());
+                    match info.version {
+                        Some(v) => {
+                            game.latest_version = Some(v);
+                            game.error = None;
+                        }
+                        None => {
+                            game.error = Some("No version found in the thread title".into());
+                            self.batch_failed += 1;
+                        }
+                    }
+                }
+                Ok(CheckOutcome::FoundThread(candidate)) => {
+                    // A suggestion, not a save: matching is generous, so the
+                    // user confirms in Details (or onboarding) that this really
+                    // is the game's thread before it is stored.
+                    game.pending_thread_url = Some(candidate.url);
+                    game.pending_thread_title = Some(candidate.title);
+                    game.error = None;
+                    found_count += 1;
+                }
+                Err(e) => {
+                    game.error = Some(e);
+                    // A failed link search is reported on the game itself; only
+                    // failed thread checks count towards the batch summary.
+                    if !was_finding {
+                        self.batch_failed += 1;
+                    }
+                }
+            }
+        }
+
+        if thread_finished == 0 && found_count == 0 {
+            // Responses for games since forgotten (or only find-link failures,
+            // already shown on the game) need no save or summary.
+            if self.pending == 0 {
+                self.batch_failed = 0;
+                self.checked_since_summary.clear();
+            }
+            return;
+        }
+        self.persist();
+
+        if found_count > 0 {
+            self.notify(
+                Severity::Info,
+                format!(
+                    "Possible thread {} found for {} — confirm {} in its details",
+                    if found_count == 1 { "link" } else { "links" },
+                    counted(found_count, "game", "games"),
+                    if found_count == 1 { "it" } else { "each" },
+                ),
+            );
+        }
+
+        if thread_finished > 0 && self.pending == 0 {
+            // Updates among the games checked in this batch only — not the
+            // whole library, whose other games' updates are not what this
+            // run of checking just found.
+            let mut checked = std::mem::take(&mut self.checked_since_summary);
+            checked.sort_unstable();
+            checked.dedup();
+            let updates = self
+                .library
+                .games
+                .iter()
+                .filter(|g| g.has_update() && checked.contains(&g.id))
+                .count();
+            // A single finished check reports on its own game (row status,
+            // details-pane error) — a batch-style summary toast for it
+            // would merely duplicate that. Summaries are for multi-game
+            // runs (see the notification policy on `notify`).
+            if checked.len() > 1 {
+                if self.batch_failed > 0 {
+                    let failed = self.batch_failed;
+                    self.notify_toast(
+                        Severity::Warning,
+                        format!("{} could not be checked", counted(failed, "game", "games")),
+                    );
+                } else if updates > 0 {
+                    self.notify_toast(
+                        Severity::Info,
+                        format!(
+                            "{} {} updates available",
+                            counted(updates, "game", "games"),
+                            if updates == 1 { "has" } else { "have" }
+                        ),
+                    );
+                } else {
+                    self.notify_toast(Severity::Success, "All checked games are up to date");
+                }
+            }
+            self.batch_failed = 0;
+        }
+    }
+
+    /// Marks every game still waiting on onboarding as skipped (and persists).
+    /// Used by the page's "Skip all" action. (App exit deliberately does not
+    /// call this: unanswered games stay candidates and are picked up again at
+    /// next launch, exactly like choosing "Not now".)
+    pub(crate) fn skip_remaining_onboarding(&mut self) {
+        let remaining = onboarding_candidates(&self.library.games);
+        if remaining.is_empty() {
+            return;
+        }
+        for game in &mut self.library.games {
+            if remaining.contains(&game.id) {
+                game.onboarding_skipped = true;
+            }
+        }
+        self.persist();
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Deliberately no onboarding handling here: games still unconfirmed and
+        // unskipped when the app closes simply remain candidates, so the next
+        // launch picks onboarding up where this one left off — identical to
+        // choosing "Not now" on the page. Only explicit Confirm/Skip (per game
+        // or "Skip all") ever changes that persisted state.
+        // Settings are saved when they change. The window placement is saved on exit.
+        let _ = self.window.save();
+    }
+}
+
+impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.clear
+    }
+
+    /// Everything that isn't drawing: background results, folder checks, Windows settings and the
+    /// theme. eframe runs this before it builds the root Ui for the frame, so a style change made
+    /// here applies to the same frame.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The custom window frame is drawn in `ui` and set once at creation; nothing
+        // toggles decorations or touches native window styles at run time.
+        self.poll_results();
+        self.capture_window(ctx);
+
+        // Renames, new folders and removals are picked up while the app is open.
+        if self.folders_checked.map_or(true, |t| t.elapsed() >= FOLDER_CHECK) {
+            self.folders_checked = Some(Instant::now());
+            self.sync_folders();
+        }
+
+        self.refresh_system(ctx);
+
+        let accent = self.effective_accent();
+        let key = (self.mode, accent);
+        if self.applied != Some(key) {
+            self.apply_theme(ctx, accent);
+            self.applied = Some(key);
+        }
+
+        // Wake periodically so changes to Windows settings are noticed when the app is idle.
+        ctx.request_repaint_after(SYSTEM_POLL);
+    }
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let accent = self.effective_accent();
+        let p = theme::palette(self.mode, accent);
+        crate::ui::shell(self, ui, p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::test_game as game;
+
+    use super::{
+        TOAST_DURATION,
+        ToastState,
+        App,
+        onboarding_candidates,
+        Duration,
+        Instant,
+        Game,
+        Severity,
+    };
+
+    #[test]
+    fn onboarding_asks_once_per_unconfirmed_unskipped_game() {
+        let games = vec![
+            game(1, false, false), // never asked -> ask
+            game(2, true, false),   // confirmed -> don't ask
+            game(3, false, true),   // skipped -> never ask again
+            game(4, false, false),  // never asked -> ask
+            game(5, true, true),    // confirmed (skip cleared in practice) -> don't ask
+        ];
+        assert_eq!(onboarding_candidates(&games), vec![1, 4]);
+        assert!(onboarding_candidates(&[]).is_empty());
+    }
+
+    #[test]
+    fn fetchable_only_includes_confirmed_games_with_url() {
+        let paused = game(1, false, true); // skipped, unconfirmed
+        let confirmed = game(2, true, false);
+        let no_url = Game {
+            thread_url: String::new(),
+            ..game(3, true, false)
+        };
+        let unconfirmed = game(4, false, false); // never asked about
+        let games = vec![paused, confirmed, no_url, unconfirmed];
+
+        // Batch fetching is confirmed-only: the
+        // paused, URL-less and merely-unconfirmed games are all excluded.
+        assert_eq!(App::fetchable(&games), vec![2]);
+    }
+
+    #[test]
+    fn toast_bar_drains_over_its_lifetime() {
+        let now = Instant::now();
+        let toast = ToastState {
+            severity: Severity::Info,
+            message: String::new(),
+            expires: now + Duration::from_millis(2500),
+        };
+        // Half the (5s) lifetime left at `now`, nothing left at expiry.
+        assert!((toast.remaining_fraction(now) - 0.5).abs() < 0.02);
+        assert_eq!(toast.remaining_fraction(now + TOAST_DURATION), 0.0);
+    }
+}

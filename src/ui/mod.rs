@@ -1,0 +1,361 @@
+//! All rendering.
+//!
+//! `shell` lays out the window (custom title bar, navigation pane, optional
+//! details pane, central page, window border/resize grips) and dispatches to
+//! the per-page submodules. Page functions are `impl App` methods defined in
+//! those submodules, so they read `self` exactly as they did when everything
+//! lived in `main.rs`; commands that mutate state live in `crate::app`.
+
+mod details;
+mod library;
+mod licenses;
+mod nav;
+mod onboarding;
+mod settings;
+
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+
+use crate::app::{onboarding_candidates, App};
+use crate::theme::Palette;
+use crate::{frame, icons, widgets};
+
+/// Width of the navigation (left) panel.
+const NAV_WIDTH: f32 = 248.0;
+
+/// Width of the details (right) panel.
+const DETAILS_WIDTH: f32 = 320.0;
+
+/// How often the app wakes while a toast is showing, so its timer bar
+/// drains smoothly (and it still dismisses on time) while idle.
+const TOAST_REPAINT: Duration = Duration::from_millis(16);
+
+/// Draws the panels of the main window and the page under them. Called once
+/// per frame from `eframe::App::ui` (see `crate::app`).
+pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
+    // Custom title bar: badge + title left, caption buttons right, drag area
+    // in between (see frame.rs). One uniform shade for the whole app — title
+    // bar, side panes and page all share the page colour; game entries
+    // differentiate themselves with alternating grey row shades instead.
+    egui::Panel::top("title_bar")
+        .exact_size(frame::TITLE_BAR_HEIGHT)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(egui::Frame::NONE.fill(p.layer))
+        .show(ui, |ui| frame::title_bar(ui, &p));
+
+    // Full-screen onboarding takes the whole area under the title bar while
+    // it is showing; the normal panes only appear once it is done.
+    if app.onboarding.open && !onboarding_candidates(&app.library.games).is_empty() {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.layer)
+                    .inner_margin(egui::Margin::same(24)),
+            )
+            .show(ui, |ui| app.onboarding_page(ui, &p));
+        show_toast(app, ui, &p);
+        frame::window_border(ui, &p, app.window.maximized);
+        frame::resize_handles(ui, app.window.maximized);
+        return;
+    }
+    if app.onboarding.open {
+        // The queue drained (last game answered on the previous frame).
+        app.onboarding.open = false;
+    }
+
+    egui::Panel::left("nav")
+        .exact_size(NAV_WIDTH)
+        .resizable(false)
+        .show_separator_line(true)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.layer)
+                .inner_margin(egui::Margin::symmetric(12, 12)),
+        )
+        .show(ui, |ui| app.nav_pane(ui, &p));
+
+    // The details pane belongs to the library page: while Settings replaces
+    // the central page it is hidden (not deselected), so closing Settings
+    // returns to the same game with its edit buffers intact.
+    if !app.settings_open
+        && let Some(id) = app.selected
+    {
+        let action = egui::Panel::right("details")
+            .exact_size(DETAILS_WIDTH)
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.layer)
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ui, |ui| app.detail_panel(ui, &p, id))
+            .inner;
+
+        if let Some(action) = action {
+            app.handle_detail(id, action);
+        }
+    }
+
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(p.layer)
+                .inner_margin(egui::Margin::same(24)),
+        )
+        .show(ui, |ui| app.content(ui, &p));
+
+    show_toast(app, ui, &p);
+
+    // Window border and resize grips last, on top of everything.
+    frame::window_border(ui, &p, app.window.maximized);
+    frame::resize_handles(ui, app.window.maximized);
+}
+
+/// What the user chose in a suggested-thread prompt.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SuggestedLinkAction {
+    /// Accept the suggestion.
+    Confirm,
+    /// Dismiss the suggestion.
+    Reject,
+}
+
+/// The "Suggested thread — is this the right game?" prompt shared by the
+/// details pane and onboarding: the suggestion's title and URL with
+/// Confirm/Reject buttons. `confirm_with_icon` selects the details pane's
+/// icon-button flavour for Confirm; onboarding uses a plain text button.
+/// Returns the choice, if a button was clicked.
+pub(crate) fn suggested_thread_prompt(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    title: &str,
+    url: &str,
+    confirm_with_icon: bool,
+) -> Option<SuggestedLinkAction> {
+    ui.label(
+        egui::RichText::new("Suggested thread — is this the right game?")
+            .small()
+            .strong()
+            .color(p.accent_text),
+    );
+    ui.label(egui::RichText::new(title).small().color(p.text_secondary));
+    ui.label(egui::RichText::new(url).small().color(p.text_secondary));
+    ui.add_space(4.0);
+    let mut action = None;
+    ui.horizontal(|ui| {
+        let confirm = if confirm_with_icon {
+            widgets::button(ui, p, icons::checkmark(), "Confirm link", true, true)
+        } else {
+            widgets::button_text(ui, p, "Confirm link", true, true)
+        };
+        if confirm.clicked() {
+            action = Some(SuggestedLinkAction::Confirm);
+        }
+        if widgets::button_text(ui, p, "Reject", false, true).clicked() {
+            action = Some(SuggestedLinkAction::Reject);
+        }
+    });
+    action
+}
+
+/// The transient toast (batch-check summaries): a card hovering at the top
+/// of the window — over the panes, pushing nothing around — that dismisses
+/// itself when its lifetime runs out. The draining bar flush with its
+/// bottom edge shows how long it has left; the card's own dismiss button
+/// also closes it early. Returns nothing; expiry/dismissal clears the toast.
+pub(crate) fn show_toast(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
+    let Some(toast) = &app.toast else {
+        return;
+    };
+    let now = Instant::now();
+    if now >= toast.expires {
+        app.toast = None;
+        return;
+    }
+    let fraction = toast.remaining_fraction(now);
+    let (severity, message) = (toast.severity, toast.message.clone());
+
+    // Wake periodically so the bar drains smoothly and the toast still
+    // dismisses on time while the app is otherwise idle.
+    ui.ctx().request_repaint_after(TOAST_REPAINT);
+
+    let response = egui::Area::new(ui.make_persistent_id("toast"))
+        .anchor(
+            egui::Align2::CENTER_TOP,
+            egui::vec2(0.0, frame::TITLE_BAR_HEIGHT + 12.0),
+        )
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_width(520.0);
+            let (dismissed, card_rect) = widgets::info_bar(ui, p, severity, &message);
+
+            // Bottom-edge timer bar, flush with the card's bottom edge and
+            // exactly the card's width (sized from the card's own rect —
+            // the area's `min_rect` can be wider than the shrink-wrapped
+            // card, which made earlier versions of this bar overshoot).
+            // Drawn over the card's bottom 3px, with the card's corner
+            // radius (4, as in `info_bar`) on its lower corners.
+            let bar_rect = egui::Rect::from_min_size(
+                egui::pos2(card_rect.left(), card_rect.bottom() - 3.0),
+                egui::vec2(card_rect.width(), 3.0),
+            );
+            let bottom_radius = egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 4,
+                se: 4,
+            };
+            let painter = ui.painter();
+            painter.rect_filled(bar_rect, bottom_radius, p.divider);
+            let filled = egui::Rect::from_min_size(
+                bar_rect.min,
+                egui::vec2(bar_rect.width() * fraction, bar_rect.height()),
+            );
+            painter.rect_filled(filled, bottom_radius, widgets::severity_color(p, severity));
+            dismissed
+        });
+    if response.inner {
+        app.toast = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::{App, ToastState};
+    use crate::model::test_game;
+    use crate::theme::{self, Mode};
+    use crate::worker::Worker;
+
+    use super::{shell, Duration, Instant, egui, widgets};
+
+    fn shape_texts(shapes: &[egui::epaint::ClippedShape], out: &mut String) {
+        fn collect(shape: &egui::epaint::Shape, out: &mut String) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push_str(text.galley.text()),
+                egui::epaint::Shape::Vec(nested) => {
+                    for shape in nested {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in shapes {
+            collect(&clipped.shape, out);
+        }
+    }
+
+    /// Renders the whole shell headlessly with one game selected and
+    /// returns every text drawn, for asserting which panes were shown.
+    fn rendered_text(
+        settings_open: bool,
+        pending: usize,
+        toast: Option<ToastState>,
+    ) -> String {
+        let ctx = theme::test_context(Mode::Dark);
+
+        let mut app = App {
+            library: crate::model::Library {
+                games: vec![test_game(1, true, false)],
+                ..Default::default()
+            },
+            worker: Worker::spawn(ctx.clone()),
+            pending,
+            batch_failed: 0,
+            checked_since_summary: Vec::new(),
+            settings: Default::default(),
+            window: Default::default(),
+            system_dark: true,
+            mode: Mode::Dark,
+            accent: None,
+            system_checked: None,
+            folders_checked: None,
+            applied: None,
+            clear: [0.0; 4],
+            row_hover: None,
+            settings_open,
+            onboarding: Default::default(),
+            licenses: Default::default(),
+            selected_folder: None,
+            selected: Some(1),
+            edit: Default::default(),
+            search: String::new(),
+            toast,
+            updates_collapsed: false,
+        };
+        // Warm-up frame: egui areas position themselves from the previous
+        // frame's rect, so an anchored area's first frame is not its
+        // steady state.
+        theme::run_headless(&ctx, Mode::Dark, egui::vec2(1400.0, 800.0), |ui, p| {
+            shell(&mut app, ui, *p);
+        });
+        let output = theme::run_headless(&ctx, Mode::Dark, egui::vec2(1400.0, 800.0), |ui, p| {
+            shell(&mut app, ui, *p);
+        });
+        // `Drop` for App saves the window placement to the real user config
+        // dir; a test must not do that.
+        std::mem::forget(app);
+
+        let mut text = String::new();
+        shape_texts(&output.shapes, &mut text);
+        text
+    }
+
+    /// Regression: opening Settings with a game selected showed the
+    /// Settings page squeezed next to the still-visible details pane.
+    /// The pane must hide while Settings is open (selection itself is
+    /// retained, so closing Settings brings it back).
+    #[test]
+    fn details_pane_hides_while_settings_is_open() {
+        let with_settings = rendered_text(true, 0, None);
+        assert!(with_settings.contains("Settings"), "settings page drawn");
+        assert!(
+            !with_settings.contains("Display name"),
+            "details pane must be hidden while Settings is open"
+        );
+
+        let without_settings = rendered_text(false, 0, None);
+        assert!(
+            without_settings.contains("Display name"),
+            "details pane drawn when Settings is closed"
+        );
+    }
+
+    /// Checking state lives on the Check confirmed button (no inline
+    /// status row), and the batch summary toasts at the top until it
+    /// expires instead of taking layout space above the list.
+    #[test]
+    fn checking_state_on_button_and_summary_toasts() {
+        let checking = rendered_text(false, 2, None);
+        assert!(
+            checking.contains("Checking...") && !checking.contains("Checking 2"),
+            "button shows a constant checking label, whatever the count: {checking:?}"
+        );
+
+        let toast = ToastState {
+            severity: widgets::Severity::Info,
+            message: "3 games have updates available".to_string(),
+            expires: Instant::now() + Duration::from_secs(5),
+        };
+        let toasted = rendered_text(false, 0, Some(toast));
+        assert!(
+            toasted.contains("have updates available"),
+            "active toast drawn: {toasted:?}"
+        );
+
+        let expired = ToastState {
+            severity: widgets::Severity::Info,
+            message: "3 games have updates available".to_string(),
+            expires: Instant::now() - Duration::from_secs(1),
+        };
+        let gone = rendered_text(false, 0, Some(expired));
+        assert!(
+            !gone.contains("have updates available"),
+            "expired toast must not be drawn"
+        );
+    }
+}
+

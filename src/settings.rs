@@ -62,16 +62,17 @@ impl ThemeChoice {
 #[serde(default)]
 pub struct Settings {
     pub theme: ThemeChoice,
-    /// The user's Mica preference. The effective state also depends on device support,
-    /// transparency effects and battery saver, which are checked at run time.
-    pub mica: bool,
+    // (The former Mica preference is gone with the backdrop itself; old settings
+    // files that still contain it simply have the unknown field ignored.)
+    /// Use the Windows accent colour when one is available. Otherwise F95 red is used.
+    pub use_accent: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::System,
-            mica: true,
+            theme: ThemeChoice::Dark,
+            use_accent: false,
         }
     }
 }
