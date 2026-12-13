@@ -53,7 +53,11 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
     } else {
         !onboarding_candidates(&app.onboarding.demo).is_empty()
     };
-    if app.onboarding.open && has_onboarding_candidates {
+    // A running browser verification covers onboarding too (it can be
+    // started from the onboarding form): the session keeps polling behind
+    // this branch, and the page simply resumes when it ends. The central
+    // panel below renders the verification pane instead.
+    if app.onboarding.open && has_onboarding_candidates && app.verify.is_none() {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -446,6 +450,12 @@ mod tests {
         assert!(text.contains("3 to go"), "progress drawn: {text:?}");
         assert!(text.contains("Demo Game One"), "first demo game drawn: {text:?}");
         assert!(text.contains("Confirm version"), "confirm action drawn: {text:?}");
+        // Demo Game One's form has a URL, so its contextual action is the
+        // verify button (disabled in demo mode, but drawn).
+        assert!(
+            text.contains("Verify in browser"),
+            "verify action drawn: {text:?}"
+        );
         assert!(
             !text.contains("Display name"),
             "normal details pane must not show behind onboarding: {text:?}"

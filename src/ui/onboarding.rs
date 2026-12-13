@@ -32,6 +32,10 @@ enum OnboardAction {
     RejectLink,
     /// Skip every remaining game for good.
     SkipAll,
+    /// Verify the form's thread URL in the embedded browser (see
+    /// `crate::webview`): reads the page past Cloudflare's challenge and
+    /// shows semantic rejections before anything is confirmed/stored.
+    Verify,
     /// Stop for now: remaining games are asked again at next launch.
     Defer,
 }
@@ -161,6 +165,40 @@ impl App {
                                 {
                                     action = Some(OnboardAction::FindLink);
                                 }
+                            } else {
+                                // With an address typed in, offer the browser
+                                // verification for it instead: on a tracker
+                                // miss this is the only way the page can be
+                                // read (and a mod/request link is rejected
+                                // here, before Confirm stores anything).
+                                ui.add_space(8.0);
+                                let can_verify = !demo
+                                    && self.webview2_available
+                                    && self.verify.is_none()
+                                    && !game.busy
+                                    && !game.finding_link;
+                                let hover = if demo {
+                                    "Unavailable in the onboarding demo."
+                                } else if !self.webview2_available {
+                                    "Needs the Microsoft Edge WebView2 Runtime (built into modern \
+                                     Windows 10/11), which is not installed on this PC."
+                                } else {
+                                    "Open this thread in an embedded browser, pass the Cloudflare \
+                                     check there, and the page is read automatically."
+                                };
+                                if widgets::button(
+                                    ui,
+                                    p,
+                                    icons::open(),
+                                    "Verify in browser",
+                                    false,
+                                    can_verify,
+                                )
+                                .on_hover_text(hover)
+                                .clicked()
+                                {
+                                    action = Some(OnboardAction::Verify);
+                                }
                             }
                             // A found link is only a suggestion until confirmed
                             // (matching is generous): accepting it fills the URL
@@ -271,6 +309,10 @@ impl App {
             }
             Some(OnboardAction::FindLink) => {
                 self.find_thread_link(id, &game.name);
+            }
+            Some(OnboardAction::Verify) => {
+                let url = self.onboarding.url.clone();
+                self.start_verify_url(id, &url);
             }
             Some(OnboardAction::ConfirmLink) => {
                 if demo {

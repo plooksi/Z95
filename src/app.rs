@@ -579,7 +579,7 @@ impl App {
         self.submit_check(CheckKind::Thread { id, url })
     }
 
-    /// Opens the verification browser on a game's thread page (see
+    /// Opens the verification browser on a game's stored thread page (see
     /// `crate::webview`): the user gets the page past Cloudflare's challenge
     /// in-app, then `poll_verify` reads the rendered page back and applies
     /// it like any other check result. Offered only for blocked checks and
@@ -588,23 +588,45 @@ impl App {
     /// place until the outcome replaces it, so cancelling restores the
     /// explanation the user came in with.
     pub(crate) fn start_verify(&mut self, id: u64) {
+        let Some(url) = self
+            .library
+            .games
+            .iter()
+            .find(|g| g.id == id)
+            .map(|game| game.thread_url.clone())
+        else {
+            return;
+        };
+        self.start_verify_url(id, &url);
+    }
+
+    /// `start_verify` for a thread address that has not been stored yet —
+    /// the onboarding form's URL field, so a typed link can be verified
+    /// (and, on a tracker miss, read at all) before it is confirmed into
+    /// the game. An invalid address lands in the game's error (shown under
+    /// the form) plus a toast, exactly like the form's own validation. In
+    /// demo mode the button that leads here is disabled, so this never
+    /// operates on demo games.
+    pub(crate) fn start_verify_url(&mut self, id: u64, url: &str) {
         if self.verify.is_some() || !self.webview2_available {
             return;
         }
-        let url = {
-            let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+        let normalized = {
+            let Some(game) = self.onboarding_game_mut(id) else {
                 return;
             };
             if game.busy || game.finding_link {
                 return;
             }
-            let Some(url) = f95::normalize_thread_url(&game.thread_url) else {
-                game.error = Some("The thread URL must be an F95Zone thread address".into());
+            let Some(normalized) = f95::normalize_thread_url(url) else {
+                let message = "That doesn't look like an F95Zone thread URL — fix it or clear it to continue";
+                game.error = Some(message.into());
+                self.notify(Severity::Error, message);
                 return;
             };
-            url
+            normalized
         };
-        self.begin_verify(id, url);
+        self.begin_verify(id, normalized);
     }
 
     /// Creates the browser for a verification of `url` on behalf of game
@@ -1432,6 +1454,82 @@ mod tests {
 
         // `Drop` for App saves the window placement to the real user config
         // dir; a test must not do that.
+        std::mem::forget(app);
+    }
+
+    #[test]
+    fn verify_from_form_url_validates_before_opening_a_browser() {
+        // The onboarding entry point validates the typed address exactly
+        // like the form's Confirm does, and never opens a session (or marks
+        // the game busy) when the address is bad or no window is attached.
+        use crate::worker::Worker;
+
+        let ctx = crate::theme::test_context(crate::theme::Mode::Dark);
+        let mut app = App {
+            library: crate::model::Library {
+                games: vec![game(1, true, false)],
+                ..Default::default()
+            },
+            worker: Worker::spawn(ctx),
+            pending: 0,
+            batch_failed: 0,
+            checked_since_summary: Vec::new(),
+            settings: Default::default(),
+            window: Default::default(),
+            system_dark: true,
+            mode: crate::theme::Mode::Dark,
+            accent: None,
+            system_checked: None,
+            folders_checked: None,
+            applied: None,
+            clear: [0.0; 4],
+            row_hover: None,
+            settings_open: false,
+            onboarding: Default::default(),
+            licenses: Default::default(),
+            selected_folder: None,
+            selected: None,
+            edit: Default::default(),
+            search: String::new(),
+            toast: None,
+            updates_collapsed: false,
+            webview2_available: true,
+            embedded_views: None,
+            verify: None,
+        };
+
+        app.start_verify_url(1, "https://evil.example/threads/game.1/");
+        assert!(app.verify.is_none());
+        let game = &app.library.games[0];
+        assert!(!game.busy);
+        assert!(
+            game.error
+                .as_deref()
+                .is_some_and(|e| e.contains("doesn't look like an F95Zone thread URL")),
+            "{:?}",
+            game.error
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("doesn't look like")),
+            "{:?}",
+            app.toast.as_ref().map(|toast| &toast.message)
+        );
+
+        // A valid address gets as far as browser creation, which here has
+        // no window handle to create one in: reported, no session, not busy.
+        app.start_verify_url(1, "https://f95zone.to/threads/game.1/");
+        assert!(app.verify.is_none());
+        assert!(!app.library.games[0].busy);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("unavailable")),
+            "{:?}",
+            app.toast.as_ref().map(|toast| &toast.message)
+        );
+
         std::mem::forget(app);
     }
 }
