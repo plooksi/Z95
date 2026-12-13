@@ -46,8 +46,14 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
         .show(ui, |ui| frame::title_bar(ui, &p));
 
     // Full-screen onboarding takes the whole area under the title bar while
-    // it is showing; the normal panes only appear once it is done.
-    if app.onboarding.open && !onboarding_candidates(&app.library.games).is_empty() {
+    // it is showing; the normal panes only appear once it is done. In demo
+    // mode the candidates are the synthetic demo games, not the library's.
+    let has_onboarding_candidates = if app.onboarding.demo.is_empty() {
+        !onboarding_candidates(&app.library.games).is_empty()
+    } else {
+        !onboarding_candidates(&app.onboarding.demo).is_empty()
+    };
+    if app.onboarding.open && has_onboarding_candidates {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -317,6 +323,7 @@ mod tests {
         settings_open: bool,
         pending: usize,
         toast: Option<ToastState>,
+        onboarding_demo: bool,
     ) -> String {
         let ctx = theme::test_context(Mode::Dark);
 
@@ -352,6 +359,10 @@ mod tests {
             embedded_views: None,
             verify: None,
         };
+        if onboarding_demo {
+            app.onboarding.demo = crate::app::demo_onboarding_games();
+            app.onboarding.open = true;
+        }
         // Warm-up frame: egui areas position themselves from the previous
         // frame's rect, so an anchored area's first frame is not its
         // steady state.
@@ -376,14 +387,14 @@ mod tests {
     /// retained, so closing Settings brings it back).
     #[test]
     fn details_pane_hides_while_settings_is_open() {
-        let with_settings = rendered_text(true, 0, None);
+        let with_settings = rendered_text(true, 0, None, false);
         assert!(with_settings.contains("Settings"), "settings page drawn");
         assert!(
             !with_settings.contains("Display name"),
             "details pane must be hidden while Settings is open"
         );
 
-        let without_settings = rendered_text(false, 0, None);
+        let without_settings = rendered_text(false, 0, None, false);
         assert!(
             without_settings.contains("Display name"),
             "details pane drawn when Settings is closed"
@@ -395,7 +406,7 @@ mod tests {
     /// expires instead of taking layout space above the list.
     #[test]
     fn checking_state_on_button_and_summary_toasts() {
-        let checking = rendered_text(false, 2, None);
+        let checking = rendered_text(false, 2, None, false);
         assert!(
             checking.contains("Checking...") && !checking.contains("Checking 2"),
             "button shows a constant checking label, whatever the count: {checking:?}"
@@ -406,7 +417,7 @@ mod tests {
             message: "3 games have updates available".to_string(),
             expires: Instant::now() + Duration::from_secs(5),
         };
-        let toasted = rendered_text(false, 0, Some(toast));
+        let toasted = rendered_text(false, 0, Some(toast), false);
         assert!(
             toasted.contains("have updates available"),
             "active toast drawn: {toasted:?}"
@@ -417,10 +428,27 @@ mod tests {
             message: "3 games have updates available".to_string(),
             expires: Instant::now() - Duration::from_secs(1),
         };
-        let gone = rendered_text(false, 0, Some(expired));
+        let gone = rendered_text(false, 0, Some(expired), false);
         assert!(
             !gone.contains("have updates available"),
             "expired toast must not be drawn"
+        );
+    }
+
+    /// The onboarding demo mode (`Z95_DEMO_ONBOARDING=1`) shows the real
+    /// full-screen onboarding page over synthetic games in the real shell:
+    /// heading, progress, first demo game and its form, and none of the
+    /// normal panes behind it.
+    #[test]
+    fn onboarding_demo_page_renders_over_demo_games() {
+        let text = rendered_text(false, 0, None, true);
+        assert!(text.contains("Set up your games"), "heading drawn: {text:?}");
+        assert!(text.contains("3 to go"), "progress drawn: {text:?}");
+        assert!(text.contains("Demo Game One"), "first demo game drawn: {text:?}");
+        assert!(text.contains("Confirm version"), "confirm action drawn: {text:?}");
+        assert!(
+            !text.contains("Display name"),
+            "normal details pane must not show behind onboarding: {text:?}"
         );
     }
 }

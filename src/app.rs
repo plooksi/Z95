@@ -44,6 +44,14 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 /// session belongs to no game (id 0): it touches nothing persisted, and its
 /// outcome is reported by toast. See `start_demo_verify`.
 pub(crate) const DEMO_VERIFY_ENV: &str = "Z95_DEMO_VERIFY";
+
+/// Setting this environment variable (to anything) opens the onboarding
+/// page at startup over synthetic demo games (see
+/// `demo_onboarding_games`), so it can be inspected in the real shell
+/// without touching the library: demo actions mutate only the demo list
+/// and never persist. Takes precedence over `DEMO_VERIFY_ENV` if both are
+/// set (the onboarding page is full-screen).
+pub(crate) const DEMO_ONBOARDING_ENV: &str = "Z95_DEMO_ONBOARDING";
 const DEMO_VERIFY_URL: &str =
     "https://f95zone.to/threads/a-night-with-yoruichi-v1-0-naughty-narratives.247448/";
 
@@ -123,6 +131,12 @@ pub(crate) struct OnboardingState {
     pub(crate) current: Option<u64>,
     pub(crate) version: String,
     pub(crate) url: String,
+    /// Demo-mode games (see `DEMO_ONBOARDING_ENV`): when non-empty, the
+    /// onboarding page runs over these synthetic games instead of the
+    /// library — actions mutate only this list and never persist, so
+    /// inspecting the page cannot touch real library state. Empty in
+    /// normal runs.
+    pub(crate) demo: Vec<Game>,
 }
 
 /// State of the dependency-licenses list in Settings. The filter result is
@@ -211,6 +225,45 @@ pub(crate) fn onboarding_candidates(games: &[Game]) -> Vec<u64> {
         .collect()
 }
 
+/// Synthetic games for the onboarding demo mode (see `DEMO_ONBOARDING_ENV`):
+/// three unconfirmed, unskipped candidates in the shapes the page must
+/// handle — a guessed version with a thread link, neither, and a guessed
+/// version awaiting a link. They live only in `OnboardingState::demo` for
+/// the session and are never persisted or written to the library file.
+pub(crate) fn demo_onboarding_games() -> Vec<Game> {
+    let demo = |id: u64, name: &str, version: &str, thread_url: &str| Game {
+        id,
+        name: name.to_string(),
+        folder: PathBuf::from("demo-games").join(name.to_lowercase().replace(' ', "-")),
+        created: None,
+        thread_url: thread_url.to_string(),
+        thread_title: String::new(),
+        installed_version: version.to_string(),
+        latest_version: None,
+        last_checked: None,
+        version_confirmed: false,
+        onboarding_skipped: false,
+        busy: false,
+        finding_link: false,
+        pending_thread_url: None,
+        pending_thread_title: None,
+        error: None,
+    };
+    vec![
+        // The thread address is a fictitious F95Zone-shaped placeholder:
+        // the demo never fetches or opens it, it only fills the form field
+        // and exercises URL validation like a real stored link would.
+        demo(
+            1,
+            "Demo Game One",
+            "v0.6",
+            "https://f95zone.to/threads/demo-game-one.12345/",
+        ),
+        demo(2, "Demo Game Two", "", ""),
+        demo(3, "Demo Game Three", "1.2.3", ""),
+    ]
+}
+
 /// Resolves the theme setting to a light or dark mode.
 fn mode_for(theme: ThemeChoice, system_dark: bool) -> Mode {
     let dark = match theme {
@@ -269,16 +322,21 @@ impl App {
         };
         // Picks up folders renamed or added while the app was closed.
         app.sync_folders();
-        // Ask once about every game whose version was never confirmed or skipped.
-        // (Not in demo mode: the verification pane should be what shows.)
-        if !onboarding_candidates(&app.library.games).is_empty()
-            && std::env::var_os(DEMO_VERIFY_ENV).is_none()
-        {
+        // Manual UI inspection aids (see `DEMO_VERIFY_ENV` /
+        // `DEMO_ONBOARDING_ENV`): demo modes show on startup instead of the
+        // real onboarding question, and the onboarding demo wins over the
+        // verification demo if both are set (it is full-screen).
+        let demo_onboarding = std::env::var_os(DEMO_ONBOARDING_ENV).is_some();
+        let demo_verify = std::env::var_os(DEMO_VERIFY_ENV).is_some();
+        if demo_onboarding {
+            app.onboarding.demo = demo_onboarding_games();
+            app.onboarding.open = true;
+        } else if !onboarding_candidates(&app.library.games).is_empty() && !demo_verify {
+            // Ask once about every game whose version was never confirmed
+            // or skipped.
             app.onboarding.open = true;
         }
-        // Manual UI inspection aid (see `DEMO_VERIFY_ENV`): open the
-        // verification pane on a sample thread, in the real shell.
-        if std::env::var_os(DEMO_VERIFY_ENV).is_some() {
+        if demo_verify && !demo_onboarding {
             app.start_demo_verify();
         }
         app
@@ -1116,6 +1174,17 @@ impl App {
         }
     }
 
+    /// The game the onboarding form acts on: in demo mode the synthetic
+    /// demo games, otherwise the library's. Callers that mutate must not
+    /// persist in demo mode (see `OnboardingState::demo`).
+    pub(crate) fn onboarding_game_mut(&mut self, id: u64) -> Option<&mut Game> {
+        if self.onboarding.demo.is_empty() {
+            self.library.games.iter_mut().find(|g| g.id == id)
+        } else {
+            self.onboarding.demo.iter_mut().find(|g| g.id == id)
+        }
+    }
+
     /// Marks every game still waiting on onboarding as skipped (and persists).
     /// Used by the page's "Skip all" action. (App exit deliberately does not
     /// call this: unanswered games stay candidates and are picked up again at
@@ -1227,6 +1296,7 @@ mod tests {
         TOAST_DURATION,
         ToastState,
         App,
+        demo_onboarding_games,
         onboarding_candidates,
         Duration,
         Instant,
@@ -1261,6 +1331,20 @@ mod tests {
         // Batch fetching is confirmed-only: the
         // paused, URL-less and merely-unconfirmed games are all excluded.
         assert_eq!(App::fetchable(&games), vec![2]);
+    }
+
+    #[test]
+    fn demo_onboarding_games_are_all_candidates() {
+        // The demo list must drive the page like real candidates: all
+        // unconfirmed and unskipped, in the shapes the form must handle.
+        let games = demo_onboarding_games();
+        assert_eq!(onboarding_candidates(&games), vec![1, 2, 3]);
+        assert_eq!(games[0].installed_version, "v0.6");
+        assert!(!games[0].thread_url.is_empty());
+        assert!(games[1].installed_version.is_empty());
+        assert!(games[1].thread_url.is_empty());
+        assert_eq!(games[2].installed_version, "1.2.3");
+        assert!(games[2].thread_url.is_empty());
     }
 
     #[test]
