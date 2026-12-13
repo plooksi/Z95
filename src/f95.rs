@@ -8,6 +8,7 @@
 //! search page is trusted — every candidate address is revalidated as a canonical
 //! F95Zone thread URL and matched against the game name before it can be stored.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -21,7 +22,7 @@ use scraper::{Html, Selector};
 
 use crate::model::{sanitize, PLATFORM_TAGS};
 
-const USER_AGENT: &str = "z95/0.1 (personal use; manual checks only)";
+const USER_AGENT: &str = "z95/1.0 (personal use; manual checks only)";
 const ALLOWED_HOST: &str = "f95zone.to";
 const ALLOWED_HOST_WWW: &str = "www.f95zone.to";
 const THREAD_PATH_PREFIX: &str = "/threads/";
@@ -33,6 +34,12 @@ const MAX_VERSION_CHARS: usize = 40;
 /// How long a request may take before it is given up on (both clients).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Most thread ids the version checker accepts in one request: 101 or more
+/// is rejected with HTTP 400 ("Invalid threads data or >100", verified
+/// against the live endpoint), the same batch size its own listing pages
+/// ask for. Bulk callers chunk to this.
+pub const SAM_MAX_IDS: usize = 100;
+
 /// DuckDuckGo HTML search endpoint used to discover thread links (F95Zone's
 /// own search needs a login; see the module docs).
 const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
@@ -42,7 +49,10 @@ const SEARCH_SITE_QUERY: &str = "site:f95zone.to/threads";
 
 #[derive(Debug, Clone)]
 pub struct ThreadInfo {
-    /// The thread title, e.g. "Some Game [v0.6] [Developer]".
+    /// The thread title, e.g. "Some Game [v0.6] [Developer]". Empty when the
+    /// version came from the website's checker alone and the thread page was
+    /// never fetched (see `fetch_thread`); callers must not read that as a
+    /// cleared title.
     pub title: String,
     /// The current version as set by the website itself: the version F95Zone
     /// tracks for the thread (see `fetch_sam_version`), falling back to the
@@ -134,17 +144,157 @@ pub fn build_client() -> Result<Client, String> {
 pub fn fetch_thread(client: &Client, input: &str) -> Result<ThreadInfo, String> {
     let url = parse_thread(input)?;
     let thread_id = thread_id_from_url(&url);
-    let info = fetch_thread_page(client, &url)?;
 
-    // Prefer the version the website itself has set for this thread (its
-    // tracked current version) over anything scraped from the page. A failed
-    // or untracked lookup falls back to the page-derived version.
-    let sam_version =
-        thread_id.and_then(|id| fetch_sam_version(client, id).ok().flatten());
-    Ok(ThreadInfo {
-        version: sam_version.or(info.version),
-        ..info
-    })
+    // The version the website itself tracks for this thread comes first: it
+    // is the most reliable source (see `ThreadInfo::version`), and it is also
+    // the only one that still works. Thread *pages* are behind a Cloudflare
+    // managed challenge (`Cf-Mitigated: challenge`, HTTP 403 "Just a
+    // moment...") for every non-browser client — a browser User-Agent and
+    // browser headers do not pass it, because passing needs the JavaScript
+    // challenge a browser runs — while the checker endpoint answers any
+    // client. Scraping the page first therefore failed every check before
+    // this lookup was ever reached; asking it first also halves the requests
+    // (one per check instead of two) for tracked threads. A tracked version
+    // is returned without fetching the page, so its title is empty and
+    // semantic page checks do not run: the checker tracks game threads only
+    // (mod, translation-request and upcoming threads answer "Thread not
+    // found"), so a version from it is itself the verification.
+    let mut sam_checked = false;
+    if let Some(id) = thread_id {
+        sam_checked = true;
+        if let Ok(Some(version)) = fetch_sam_version(client, id) {
+            return Ok(ThreadInfo {
+                title: String::new(),
+                version: Some(version),
+            });
+        }
+    }
+
+    // Untracked by the checker (or no thread id to ask with): fall back to
+    // scraping the page for its title and starter-post/title version, with
+    // the semantic thread-type checks that only the page can provide.
+    fetch_thread_page(client, &url).map_err(|e| blocked_page_error(e, sam_checked))
+}
+
+/// Batch version of `fetch_thread` for the "check confirmed games" sweep:
+/// one checker request per `SAM_MAX_IDS` distinct thread ids (instead of one
+/// per game), then a page scrape only for games the tracker yielded no
+/// version for. Each game's result is handed to `on_result` (game id plus
+/// its `fetch_thread`-equivalent outcome) as soon as it is known — parse
+/// failures first, then tracker hits, then page fallbacks — so a long batch
+/// updates game by game instead of all at the end. `pace` is called before
+/// every network request after the first (the caller supplies its usual
+/// between-requests pause; checked here so chunk and fallback requests are
+/// paced alike). Returns false without checking further when `on_result`
+/// returns false (the receiver has gone away).
+pub fn fetch_threads(
+    client: &Client,
+    threads: &[(u64, String)],
+    pace: &dyn Fn(),
+    on_result: &mut dyn FnMut(u64, Result<ThreadInfo, String>) -> bool,
+) -> bool {
+    struct Entry {
+        id: u64,
+        parsed: Result<Url, String>,
+    }
+    let entries: Vec<Entry> = threads
+        .iter()
+        .map(|(id, url)| Entry {
+            id: *id,
+            parsed: parse_thread(url),
+        })
+        .collect();
+
+    // Unparseable addresses need no network at all.
+    for entry in &entries {
+        if let Err(message) = &entry.parsed
+            && !on_result(entry.id, Err(message.clone()))
+        {
+            return false;
+        }
+    }
+
+    // Distinct thread ids, first-seen order (two games can share a thread).
+    let mut seen = HashSet::new();
+    let mut thread_ids = Vec::new();
+    for entry in &entries {
+        if let Ok(url) = &entry.parsed
+            && let Some(thread_id) = thread_id_from_url(url)
+            && seen.insert(thread_id)
+        {
+            thread_ids.push(thread_id);
+        }
+    }
+
+    // Tracker sweep, one chunk request at a time, reporting each chunk's
+    // hits before asking for the next chunk so a large batch streams in
+    // instead of landing all at once at the end. A failed chunk (network,
+    // HTTP error) yields no versions for its ids, exactly as a failed single
+    // lookup does in `fetch_thread`: those games fall through to the page
+    // scrape below.
+    let mut tracked: HashMap<u64, String> = HashMap::new();
+    let mut first_request = true;
+    for chunk in thread_ids.chunks(SAM_MAX_IDS) {
+        if first_request {
+            first_request = false;
+        } else {
+            pace();
+        }
+        let versions = fetch_sam_versions(client, chunk).unwrap_or_default();
+        for entry in &entries {
+            if let Ok(url) = &entry.parsed
+                && let Some(thread_id) = thread_id_from_url(url)
+                && let Some(version) = versions.get(&thread_id)
+                && !on_result(
+                    entry.id,
+                    Ok(ThreadInfo {
+                        title: String::new(),
+                        version: Some(version.clone()),
+                    }),
+                )
+            {
+                return false;
+            }
+        }
+        tracked.extend(versions);
+    }
+
+    // Tracker misses (and id-less addresses): the page scrape, as in
+    // `fetch_thread`, paced like every other request.
+    for entry in &entries {
+        if let Ok(url) = &entry.parsed {
+            let thread_id = thread_id_from_url(url);
+            if thread_id.is_some_and(|id| tracked.contains_key(&id)) {
+                continue;
+            }
+            if first_request {
+                first_request = false;
+            } else {
+                pace();
+            }
+            let result = fetch_thread_page(client, url)
+                .map_err(|e| blocked_page_error(e, thread_id.is_some()));
+            if !on_result(entry.id, result) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Adds the reason to a thread-page failure when the tracker has already
+/// yielded no version — a bare "HTTP 403 Forbidden" would leave the user
+/// guessing at a ban or a bad link. The `HTTP …` prefix is kept
+/// (`is_request_error` matches on it).
+fn blocked_page_error(error: String, sam_checked: bool) -> String {
+    if sam_checked && error.starts_with("HTTP 403") {
+        format!(
+            "{error} — Cloudflare challenged the thread page (it requires a browser \
+             session), and F95Zone's version tracker yielded no version for this thread"
+        )
+    } else {
+        error
+    }
 }
 
 /// Fetches and parses one thread page, refusing threads that are not the
@@ -184,15 +334,27 @@ fn thread_id_from_url(url: &Url) -> Option<u64> {
     })
 }
 
-/// The version F95Zone itself tracks for a thread, from its checker endpoint:
-/// `GET /sam/checker.php?threads=<id>` → `{"status":"ok","msg":{"<id>":"v1.2"}}`.
-/// Returns Ok(None) when the thread is untracked or its version is "Unknown".
-fn fetch_sam_version(client: &Client, thread_id: u64) -> Result<Option<String>, String> {
+/// The versions F95Zone itself tracks for threads, from its checker
+/// endpoint: `GET /sam/checker.php?threads=<id>,<id>,…` →
+/// `{"status":"ok","msg":{"<id>":"v1.2",…}}`, with one entry per tracked
+/// thread among those asked (untracked ids are simply absent). The caller
+/// chunks to `SAM_MAX_IDS`; asking for more is rejected by the site (HTTP
+/// 400). An empty `ids` makes no request.
+pub fn fetch_sam_versions(
+    client: &Client,
+    ids: &[u64],
+) -> Result<HashMap<u64, String>, String> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let joined = ids
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let mut endpoint = Url::parse("https://f95zone.to/sam/checker.php")
         .map_err(|_| "could not build the version checker address".to_string())?;
-    endpoint
-        .query_pairs_mut()
-        .append_pair("threads", &thread_id.to_string());
+    endpoint.query_pairs_mut().append_pair("threads", &joined);
 
     let response = client
         .get(endpoint)
@@ -202,26 +364,41 @@ fn fetch_sam_version(client: &Client, thread_id: u64) -> Result<Option<String>, 
         return Err(format!("HTTP {}", response.status()));
     }
     let body = read_body_limited(response)?;
-    Ok(parse_sam_version(&body, thread_id))
+    Ok(parse_sam_versions(&body))
 }
 
-/// Extracts one thread's version from a checker response body. Anything other
-/// than a successful response carrying a usable version for this id is None
-/// (including F95Zone's "Unknown" sentinel for untracked threads).
-fn parse_sam_version(body: &str, thread_id: u64) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
-    if value.get("status")?.as_str()? != "ok" {
-        return None;
+/// The version F95Zone itself tracks for one thread (see `fetch_sam_versions`
+/// with a single id). Returns Ok(None) when the thread is untracked or its
+/// version is "Unknown".
+fn fetch_sam_version(client: &Client, thread_id: u64) -> Result<Option<String>, String> {
+    Ok(fetch_sam_versions(client, &[thread_id])?.remove(&thread_id))
+}
+
+/// Extracts every usable tracked version from a checker response body.
+/// Anything other than a successful response yields an empty map; entries
+/// with an unparseable id, a non-string or empty version, or the "Unknown"
+/// sentinel are skipped (untracked threads have no entry at all, but a
+/// tracked-then-removed one can still carry the sentinel).
+fn parse_sam_versions(body: &str) -> HashMap<u64, String> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return HashMap::new();
+    };
+    if value.get("status").and_then(|v| v.as_str()) != Some("ok") {
+        return HashMap::new();
     }
-    let version = value
-        .get("msg")?
-        .get(thread_id.to_string())?
-        .as_str()?
-        .trim();
-    if version.is_empty() || version == "Unknown" {
-        return None;
-    }
-    Some(limit(&sanitize(version), MAX_VERSION_CHARS))
+    let Some(msg) = value.get("msg").and_then(|v| v.as_object()) else {
+        return HashMap::new();
+    };
+    msg.iter()
+        .filter_map(|(key, value)| {
+            let thread_id: u64 = key.parse().ok()?;
+            let version = value.as_str()?.trim();
+            if version.is_empty() || version == "Unknown" {
+                return None;
+            }
+            Some((thread_id, limit(&sanitize(version), MAX_VERSION_CHARS)))
+        })
+        .collect()
 }
 
 /// Checks a response is a successful HTML page and reads it, size-limited so a
@@ -274,12 +451,13 @@ pub fn build_search_client() -> Result<Client, String> {
 /// they match the name just as well as the real thread but are not it.
 /// Title/slug markers exclude most of them (`is_translation_request`,
 /// `is_mod_thread_title`, `is_upcoming_thread`), and each surviving
-/// candidate is then verified by fetching it (`fetch_thread` rejects
-/// mod/request/upcoming threads even when the search title hides the type,
-/// and the fetch must yield a discoverable version — starter-post field,
-/// title bracket, or F95Zone's tracked version — which announcement and
-/// request threads do not have); rejected or unfetchable candidates fall
-/// through to the next best match.
+/// candidate is then verified by fetching it: the fetch must yield a
+/// discoverable version — F95Zone's tracked version, or, for threads the
+/// tracker does not know, the starter-post field or title bracket — which
+/// announcement and request threads do not have, and untracked candidates
+/// additionally get the page-level mod/request/upcoming rejection (see
+/// `fetch_thread`) even when the search title hides the type; rejected or
+/// unfetchable candidates fall through to the next best match.
 /// (F95Zone's own search requires a login, so discovery goes through a search
 /// restricted to `site:f95zone.to/threads`; see the module docs.)
 pub fn fetch_thread_link(client: &Client, game_name: &str) -> Result<ThreadCandidate, String> {
@@ -310,8 +488,9 @@ pub fn fetch_thread_link(client: &Client, game_name: &str) -> Result<ThreadCandi
     // Verify ranked candidates best-first by fetching them: a mod,
     // translation-request or upcoming thread can hide its type in the
     // search title (and, with bracketed trailers stripped for matching,
-    // tie exactly with the real thread), but not on its own page — and
-    // announcement/request threads yield no discoverable version there.
+    // tie exactly with the real thread), but not on its own page or in the
+    // version tracker — announcement/request threads yield no discoverable
+    // version either way.
     // A candidate whose verification *request* fails (F95Zone rejecting or
     // rate-limiting us, a network error) is not evidence against it like
     // the semantic rejections are, so remember the first such error: if no
@@ -604,7 +783,7 @@ fn ranked_thread_matches(
         // already drops them; this keeps the guarantee for candidates from
         // any other caller. (A mod thread whose search title lacks the
         // "Mod" prefix can still slip through here — `fetch_thread_link`'s
-        // page fetch is what catches those.)
+        // verification fetch is what catches those.)
         if is_translation_request(&candidate.title, &candidate.url)
             || is_mod_thread_title(&candidate.title)
             || is_upcoming_thread(&candidate.title, &candidate.url)
@@ -778,9 +957,14 @@ fn version_from_title(title: &str) -> Option<String> {
 mod tests {
     use super::{
         ThreadCandidate,
+        ThreadInfo,
+        blocked_page_error,
+        build_client,
+        fetch_thread,
+        fetch_threads,
         normalize_thread_url,
         thread_id_from_url,
-        parse_sam_version,
+        parse_sam_versions,
         is_request_error,
         search_was_blocked,
         parse_search_results,
@@ -1042,23 +1226,154 @@ mod tests {
 
     #[test]
     fn sam_version_comes_from_the_website_checker() {
-        // Shape verified against the live endpoint.
+        // Shape verified against the live endpoint. One id's version is its
+        // entry in the bulk map.
+        let version = |body: &str, id: u64| parse_sam_versions(body).remove(&id);
         let body = r#"{"status":"ok","msg":{"1697":"v1.49.2","247448":"v1.0"}}"#;
-        assert_eq!(parse_sam_version(body, 1697).as_deref(), Some("v1.49.2"));
-        assert_eq!(parse_sam_version(body, 247448).as_deref(), Some("v1.0"));
+        assert_eq!(version(body, 1697).as_deref(), Some("v1.49.2"));
+        assert_eq!(version(body, 247448).as_deref(), Some("v1.0"));
         // Untracked id, the "Unknown" sentinel, error status and garbage all
         // mean "no website-set version" (caller falls back to the page).
-        assert_eq!(parse_sam_version(body, 999), None);
+        assert_eq!(version(body, 999), None);
         assert_eq!(
-            parse_sam_version(r#"{"status":"ok","msg":{"5":"Unknown"}}"#, 5),
+            version(r#"{"status":"ok","msg":{"5":"Unknown"}}"#, 5),
             None
         );
         assert_eq!(
-            parse_sam_version(r#"{"status":"error","msg":"nope"}"#, 5),
+            version(r#"{"status":"error","msg":"nope"}"#, 5),
             None
         );
-        assert_eq!(parse_sam_version("not json", 5), None);
-        assert_eq!(parse_sam_version(r#"{"status":"ok","msg":{"5":""}}"#, 5), None);
+        assert_eq!(version("not json", 5), None);
+        assert_eq!(version(r#"{"status":"ok","msg":{"5":""}}"#, 5), None);
+    }
+
+    #[test]
+    fn sam_versions_come_from_a_bulk_checker_response() {
+        // Shape verified against the live endpoint. Only clean, usable
+        // entries survive: the "Unknown" sentinel, empty and non-string
+        // versions, and unparseable ids are dropped, as are untracked ids
+        // (absent from the response altogether).
+        let body = r#"{"status":"ok","msg":{"1697":"v1.49.2","247448":"v1.0","5":"Unknown","6":"","7":123,"x":"v9"}}"#;
+        let versions = parse_sam_versions(body);
+        assert_eq!(versions.get(&1697).map(String::as_str), Some("v1.49.2"));
+        assert_eq!(versions.get(&247448).map(String::as_str), Some("v1.0"));
+        assert_eq!(versions.len(), 2);
+        // Error status and garbage yield nothing.
+        assert!(parse_sam_versions(r#"{"status":"error","msg":"Thread not found"}"#).is_empty());
+        assert!(parse_sam_versions("not json").is_empty());
+    }
+
+    #[test]
+    fn blocked_page_error_explains_a_challenged_thread_page() {
+        // Tracker yielded nothing and the page is challenged: say both, so a
+        // bare 403 is not mistaken for a ban or a bad link. The `HTTP …`
+        // prefix survives (see `is_request_error`).
+        let explained = blocked_page_error("HTTP 403 Forbidden".to_string(), true);
+        assert!(explained.starts_with("HTTP 403 Forbidden"), "{explained}");
+        assert!(explained.contains("Cloudflare"), "{explained}");
+        assert!(explained.contains("tracker"), "{explained}");
+        assert!(is_request_error(&explained));
+
+        // Without a tracker lookup, or for any other failure, the original
+        // error stands unchanged.
+        assert_eq!(
+            blocked_page_error("HTTP 403 Forbidden".to_string(), false),
+            "HTTP 403 Forbidden"
+        );
+        assert_eq!(
+            blocked_page_error("HTTP 404 Not Found".to_string(), true),
+            "HTTP 404 Not Found"
+        );
+    }
+
+    /// Regression test for the "every update check is HTTP 403" failure:
+    /// thread pages sit behind a Cloudflare managed challenge that no
+    /// non-browser client passes, so a tracked thread must answer from the
+    /// checker endpoint alone. Live-network; run explicitly with
+    /// `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "live F95Zone network test"]
+    fn live_tracked_thread_answers_from_the_checker_despite_the_page_challenge() {
+        let client = build_client().expect("client should build");
+        let info = fetch_thread(
+            &client,
+            "https://f95zone.to/threads/a-night-with-yoruichi-v1-0-naughty-narratives.247448/",
+        )
+        .expect("a tracked thread should yield its version without the thread page");
+        assert!(
+            info.version.as_deref().is_some_and(|v| !v.is_empty()),
+            "expected a tracked version, got {info:?}"
+        );
+        // Checker-only: no page was fetched for a title.
+        assert!(info.title.is_empty(), "unexpected title: {:?}", info.title);
+    }
+
+    /// The batch counterpart: several games (two of them sharing one
+    /// thread, one pointing at a mod thread the tracker does not know) are
+    /// checked in a single checker request, every game reports once,
+    /// tracked games answer from the tracker, and the mod thread fails —
+    /// via the page fallback, whose Cloudflare challenge (or, when the
+    /// page does load, the mod rejection) is the expected failure here.
+    /// Live-network; run explicitly with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "live F95Zone network test"]
+    fn live_batch_answers_tracked_games_from_one_checker_request() {
+        let client = build_client().expect("client should build");
+        let yoruichi =
+            "https://f95zone.to/threads/a-night-with-yoruichi-v1-0-naughty-narratives.247448/"
+                .to_string();
+        let threads = vec![
+            (1, yoruichi.clone()),
+            (2, "https://f95zone.to/threads/some-game-v1-0-dev.1697/".to_string()),
+            (3, yoruichi),
+            (
+                4,
+                "https://f95zone.to/threads/unholy-maiden-seed-of-profanity-final-dragna-studios.289183/"
+                    .to_string(),
+            ),
+        ];
+        let mut results: Vec<(u64, Result<ThreadInfo, String>)> = Vec::new();
+        let finished = fetch_threads(
+            &client,
+            &threads,
+            &|| {},
+            &mut |id, result| {
+                results.push((id, result));
+                true
+            },
+        );
+        assert!(finished);
+        assert_eq!(results.len(), threads.len(), "{results:?}");
+
+        for game_id in [1, 2, 3] {
+            let (_, result) = results
+                .iter()
+                .find(|(id, _)| *id == game_id)
+                .expect("every game reports");
+            let info = result
+                .as_ref()
+                .unwrap_or_else(|e| panic!("game {game_id} should be tracked: {e}"));
+            assert!(
+                info.version.as_deref().is_some_and(|v| !v.is_empty()),
+                "game {game_id} should carry a tracked version: {info:?}"
+            );
+            assert!(info.title.is_empty(), "game {game_id} should be checker-only");
+        }
+        // Games 1 and 3 share a thread, so they share its tracked version.
+        let version = |game_id: u64| {
+            results
+                .iter()
+                .find(|(id, _)| *id == game_id)
+                .and_then(|(_, r)| r.as_ref().ok())
+                .and_then(|info| info.version.clone())
+        };
+        assert_eq!(version(1), version(3));
+
+        let (_, mod_result) = results.iter().find(|(id, _)| *id == 4).expect("mod game reports");
+        assert!(
+            mod_result.is_err(),
+            "a mod thread must not yield a game version: {mod_result:?}"
+        );
     }
 
     #[test]

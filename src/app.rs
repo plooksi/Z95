@@ -421,45 +421,51 @@ impl App {
     /// busy flag (`busy` / `finding_link`) and clear `error` on the game —
     /// that needs the borrow they already hold, so it stays with them.
     /// Always returns true (the request was queued); callers return it.
-    fn submit_check(&mut self, id: u64, kind: CheckKind) -> bool {
-        self.worker.submit(CheckRequest { id, kind });
+    fn submit_check(&mut self, kind: CheckKind) -> bool {
+        self.worker.submit(CheckRequest { kind });
         self.pending += 1;
         true
     }
 
-    pub(crate) fn check_game(&mut self, id: u64) -> bool {
-        let url = {
-            let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
-                return false;
-            };
-            if game.busy {
-                return false;
-            }
-            if game.thread_url.is_empty() {
-                game.error = Some("Set an F95Zone thread URL first".into());
-                return false;
-            }
-            // Check the stored address again, in case the library file was edited by hand.
-            let Some(url) = f95::normalize_thread_url(&game.thread_url) else {
-                game.error = Some("The thread URL must be an F95Zone thread address".into());
-                return false;
-            };
-            // A game whose onboarding prompt was skipped is not fetched at all until
-            // its version is manually added and confirmed.
-            if game.fetch_paused() {
-                game.error = Some(
-                    "Checks are paused for this game until its installed version is added and confirmed"
-                        .into(),
-                );
-                return false;
-            }
-
-            game.busy = true;
-            game.error = None;
-            url
+    /// Validates that a thread check may be sent for `id` and, when it may,
+    /// marks the game busy (clearing its error) and returns the normalized
+    /// thread URL to fetch. On any refusal the reason is left in the game's
+    /// `error` (except when the game is already busy) and None is returned.
+    /// Shared by the single-game check and the batch sweep.
+    fn prepare_thread_check(&mut self, id: u64) -> Option<String> {
+        let game = self.library.games.iter_mut().find(|g| g.id == id)?;
+        if game.busy {
+            return None;
+        }
+        if game.thread_url.is_empty() {
+            game.error = Some("Set an F95Zone thread URL first".into());
+            return None;
+        }
+        // Check the stored address again, in case the library file was edited by hand.
+        let Some(url) = f95::normalize_thread_url(&game.thread_url) else {
+            game.error = Some("The thread URL must be an F95Zone thread address".into());
+            return None;
         };
+        // A game whose onboarding prompt was skipped is not fetched at all until
+        // its version is manually added and confirmed.
+        if game.fetch_paused() {
+            game.error = Some(
+                "Checks are paused for this game until its installed version is added and confirmed"
+                    .into(),
+            );
+            return None;
+        }
 
-        self.submit_check(id, CheckKind::Thread { url })
+        game.busy = true;
+        game.error = None;
+        Some(url)
+    }
+
+    pub(crate) fn check_game(&mut self, id: u64) -> bool {
+        let Some(url) = self.prepare_thread_check(id) else {
+            return false;
+        };
+        self.submit_check(CheckKind::Thread { id, url })
     }
 
     /// Searches for this game's F95Zone thread by name and, on a confident
@@ -481,12 +487,10 @@ impl App {
             game.finding_link = true;
             game.error = None;
         }
-        self.submit_check(
+        self.submit_check(CheckKind::FindThread {
             id,
-            CheckKind::FindThread {
-                name: name.to_string(),
-            },
-        )
+            name: name.to_string(),
+        })
     }
 
     /// Accepts a suggested thread link for `id`: takes the pending
@@ -559,12 +563,22 @@ impl App {
             .collect()
     }
 
-    /// Sends checks for every fetchable (confirmed) game. Returns how many were sent.
+    /// Sends checks for every fetchable (confirmed) game as one batch
+    /// request (the worker asks F95Zone's version tracker in batches of ids
+    /// and reports one response per game, each counted pending here).
+    /// Returns how many were sent; fetchable games whose stored URL no
+    /// longer validates keep the refusal in their `error` instead.
     fn submit_confirmed_checks(&mut self) -> usize {
         let ids = Self::fetchable(&self.library.games);
-        let count = ids.len();
-        for id in &ids {
-            self.check_game(*id);
+        let threads: Vec<(u64, String)> = ids
+            .into_iter()
+            .filter_map(|id| self.prepare_thread_check(id).map(|url| (id, url)))
+            .collect();
+        let count = threads.len();
+        if !threads.is_empty() {
+            self.pending += threads.len();
+            self.worker
+                .submit(CheckRequest { kind: CheckKind::Threads { threads } });
         }
         count
     }
@@ -760,7 +774,12 @@ impl App {
                 Ok(CheckOutcome::Thread(info)) => {
                     thread_finished += 1;
                     self.checked_since_summary.push(id);
-                    game.thread_title = info.title;
+                    // A checker-only result carries no title (the thread page
+                    // was not fetched); keep the last seen one rather than
+                    // erasing it.
+                    if !info.title.is_empty() {
+                        game.thread_title = info.title;
+                    }
                     game.last_checked = Some(now_unix());
                     match info.version {
                         Some(v) => {

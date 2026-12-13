@@ -6,18 +6,25 @@ use eframe::egui;
 
 use crate::f95::{self, ThreadCandidate, ThreadInfo};
 
-/// Pause between requests so the app never hammers the site.
+/// Pause between requests so the app never hammers the site. Applied
+/// between every pair of network requests — single checks, batch checker
+/// chunks and their page fallbacks alike (the batch path paces its own
+/// requests with this same pause; this covers the seams around it).
 const DELAY_BETWEEN_REQUESTS: Duration = Duration::from_millis(1500);
 
 pub enum CheckKind {
-    /// Fetch a thread page by its known URL and read its title/version.
-    Thread { url: String },
+    /// Fetch one thread by its known URL and read its title/version.
+    Thread { id: u64, url: String },
+    /// Check many threads at once (game id + known URL per game): the
+    /// version tracker is asked in batches of ids rather than per game,
+    /// untracked games fall back to their thread page, and one response is
+    /// emitted per game as its result is known.
+    Threads { threads: Vec<(u64, String)> },
     /// Search for a game's F95Zone thread by name (the game has no URL yet).
-    FindThread { name: String },
+    FindThread { id: u64, name: String },
 }
 
 pub struct CheckRequest {
-    pub id: u64,
     pub kind: CheckKind,
 }
 
@@ -46,20 +53,63 @@ impl Worker {
             let thread_client = f95::build_client();
             let search_client = f95::build_search_client();
 
-            for req in req_rx {
-                let result = match &req.kind {
-                    CheckKind::Thread { url } => match &thread_client {
-                        Ok(c) => f95::fetch_thread(c, url).map(CheckOutcome::Thread),
-                        Err(e) => Err(e.clone()),
+            'requests: for req in req_rx {
+                // False once the UI has gone away and there is nobody left
+                // to report to (a batch reports once per game).
+                let sent = match req.kind {
+                    CheckKind::Thread { id, url } => {
+                        let result = match &thread_client {
+                            Ok(c) => f95::fetch_thread(c, &url).map(CheckOutcome::Thread),
+                            Err(e) => Err(e.clone()),
+                        };
+                        res_tx.send(CheckResponse { id, result }).is_ok()
+                    }
+                    CheckKind::Threads { threads } => match &thread_client {
+                        Ok(c) => {
+                            let mut emit = |id: u64, result: Result<ThreadInfo, String>| {
+                                let sent = res_tx
+                                    .send(CheckResponse {
+                                        id,
+                                        result: result.map(CheckOutcome::Thread),
+                                    })
+                                    .is_ok();
+                                if sent {
+                                    ctx.request_repaint();
+                                }
+                                sent
+                            };
+                            let pace = || thread::sleep(DELAY_BETWEEN_REQUESTS);
+                            f95::fetch_threads(c, &threads, &pace, &mut emit)
+                        }
+                        Err(e) => {
+                            let mut sent = true;
+                            for (id, _) in &threads {
+                                sent = res_tx
+                                    .send(CheckResponse {
+                                        id: *id,
+                                        result: Err(e.clone()),
+                                    })
+                                    .is_ok();
+                                if !sent {
+                                    break;
+                                }
+                                ctx.request_repaint();
+                            }
+                            sent
+                        }
                     },
-                    CheckKind::FindThread { name } => match &search_client {
-                        Ok(c) => f95::fetch_thread_link(c, name).map(CheckOutcome::FoundThread),
-                        Err(e) => Err(e.clone()),
-                    },
+                    CheckKind::FindThread { id, name } => {
+                        let result = match &search_client {
+                            Ok(c) => {
+                                f95::fetch_thread_link(c, &name).map(CheckOutcome::FoundThread)
+                            }
+                            Err(e) => Err(e.clone()),
+                        };
+                        res_tx.send(CheckResponse { id, result }).is_ok()
+                    }
                 };
-
-                if res_tx.send(CheckResponse { id: req.id, result }).is_err() {
-                    break; // UI has gone away
+                if !sent {
+                    break 'requests; // UI has gone away
                 }
                 ctx.request_repaint();
                 thread::sleep(DELAY_BETWEEN_REQUESTS);
