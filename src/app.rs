@@ -38,6 +38,15 @@ const TOAST_DURATION: Duration = Duration::from_secs(5);
 const VERIFY_POLL: Duration = Duration::from_millis(500);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Setting this environment variable (to anything) opens a demo
+/// verification session on a sample thread at startup, so the verification
+/// pane can be inspected in the real shell without library setup. The demo
+/// session belongs to no game (id 0): it touches nothing persisted, and its
+/// outcome is reported by toast. See `start_demo_verify`.
+pub(crate) const DEMO_VERIFY_ENV: &str = "Z95_DEMO_VERIFY";
+const DEMO_VERIFY_URL: &str =
+    "https://f95zone.to/threads/a-night-with-yoruichi-v1-0-naughty-narratives.247448/";
+
 /// A transient notification hovering at the top of the window (see
 /// `ui::show_toast`). Every user-facing notification (`App::notify`) uses
 /// this overlay form, so feedback never pushes the page content around.
@@ -261,8 +270,16 @@ impl App {
         // Picks up folders renamed or added while the app was closed.
         app.sync_folders();
         // Ask once about every game whose version was never confirmed or skipped.
-        if !onboarding_candidates(&app.library.games).is_empty() {
+        // (Not in demo mode: the verification pane should be what shows.)
+        if !onboarding_candidates(&app.library.games).is_empty()
+            && std::env::var_os(DEMO_VERIFY_ENV).is_none()
+        {
             app.onboarding.open = true;
+        }
+        // Manual UI inspection aid (see `DEMO_VERIFY_ENV`): open the
+        // verification pane on a sample thread, in the real shell.
+        if std::env::var_os(DEMO_VERIFY_ENV).is_some() {
+            app.start_demo_verify();
         }
         app
     }
@@ -529,6 +546,13 @@ impl App {
             };
             url
         };
+        self.begin_verify(id, url);
+    }
+
+    /// Creates the browser for a verification of `url` on behalf of game
+    /// `id` (0 for the demo session, which has no game to mark busy) and
+    /// installs it as the active session. Reports creation failure by toast.
+    fn begin_verify(&mut self, id: u64, url: String) {
         let Some(parent) = self.embedded_views.as_ref() else {
             self.notify(
                 Severity::Error,
@@ -553,6 +577,17 @@ impl App {
             }
             Err(e) => self.notify(Severity::Error, e),
         }
+    }
+
+    /// Opens the demo verification session (see `DEMO_VERIFY_ENV`): a sample
+    /// thread page in the verification pane, belonging to no game, purely so
+    /// the pane can be inspected in the real shell. Inert when the WebView2
+    /// Runtime is missing, like the real thing.
+    pub(crate) fn start_demo_verify(&mut self) {
+        if self.verify.is_some() || !self.webview2_available {
+            return;
+        }
+        self.begin_verify(0, DEMO_VERIFY_URL.to_string());
     }
 
     /// Abandons an in-flight verification, leaving the game's previous
@@ -582,22 +617,26 @@ impl App {
         let f95::ThreadInfo { title, version } = info;
         let missing = version.is_none();
         let shown = version.as_deref().map(display_version);
-        let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
-            return;
-        };
-        game.busy = false;
-        if !title.is_empty() {
-            game.thread_title = title;
-        }
-        game.last_checked = Some(now_unix());
-        match version {
-            Some(version) => {
-                game.latest_version = Some(version);
-                game.error = None;
+        // No game to apply to (the demo session, or a game forgotten
+        // mid-verification): nothing is persisted, but the outcome is still
+        // reported below.
+        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+            game.busy = false;
+            if !title.is_empty() {
+                game.thread_title = title;
             }
-            None => game.error = Some("No version found on the verified thread page".into()),
+            game.last_checked = Some(now_unix());
+            match version {
+                Some(version) => {
+                    game.latest_version = Some(version);
+                    game.error = None;
+                }
+                None => {
+                    game.error = Some("No version found on the verified thread page".into())
+                }
+            }
+            self.persist();
         }
-        self.persist();
         if missing {
             self.notify(
                 Severity::Warning,
@@ -1235,5 +1274,80 @@ mod tests {
         // Half the (5s) lifetime left at `now`, nothing left at expiry.
         assert!((toast.remaining_fraction(now) - 0.5).abs() < 0.02);
         assert_eq!(toast.remaining_fraction(now + TOAST_DURATION), 0.0);
+    }
+
+    #[test]
+    fn verified_thread_without_a_game_still_reports_outcome() {
+        // The demo session (game id 0, see `DEMO_VERIFY_ENV`) and a game
+        // forgotten mid-verification have nothing to apply to, but the
+        // extraction outcome must still reach the user instead of closing
+        // the pane in silence.
+        use crate::f95::ThreadInfo;
+        use crate::worker::Worker;
+
+        let ctx = crate::theme::test_context(crate::theme::Mode::Dark);
+        let mut app = App {
+            library: crate::model::Library::default(),
+            worker: Worker::spawn(ctx),
+            pending: 0,
+            batch_failed: 0,
+            checked_since_summary: Vec::new(),
+            settings: Default::default(),
+            window: Default::default(),
+            system_dark: true,
+            mode: crate::theme::Mode::Dark,
+            accent: None,
+            system_checked: None,
+            folders_checked: None,
+            applied: None,
+            clear: [0.0; 4],
+            row_hover: None,
+            settings_open: false,
+            onboarding: Default::default(),
+            licenses: Default::default(),
+            selected_folder: None,
+            selected: None,
+            edit: Default::default(),
+            search: String::new(),
+            toast: None,
+            updates_collapsed: false,
+            webview2_available: false,
+            embedded_views: None,
+            verify: None,
+        };
+
+        app.apply_verified_thread(
+            0,
+            ThreadInfo {
+                title: "Some Game [v1.2]".into(),
+                version: Some("1.2".into()),
+            },
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("latest version v1.2")),
+            "{:?}",
+            app.toast.as_ref().map(|toast| &toast.message)
+        );
+
+        app.apply_verified_thread(
+            0,
+            ThreadInfo {
+                title: "Some Game".into(),
+                version: None,
+            },
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("no version was found")),
+            "{:?}",
+            app.toast.as_ref().map(|toast| &toast.message)
+        );
+
+        // `Drop` for App saves the window placement to the real user config
+        // dir; a test must not do that.
+        std::mem::forget(app);
     }
 }

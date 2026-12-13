@@ -191,7 +191,9 @@ fn verify_page(app: &mut App, ui: &mut egui::Ui, p: &Palette) -> bool {
                 .find(|game| game.id == session.game_id)
         })
         .map(|game| game.name.clone())
-        .unwrap_or_default();
+        // Gameless sessions (the demo, or a game forgotten mid-verification)
+        // still get a sane heading.
+        .unwrap_or_else(|| "thread".to_string());
     let mut cancel = false;
     ui.horizontal(|ui| {
         ui.label(
