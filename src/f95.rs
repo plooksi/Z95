@@ -27,7 +27,9 @@ const ALLOWED_HOST: &str = "f95zone.to";
 const ALLOWED_HOST_WWW: &str = "www.f95zone.to";
 const THREAD_PATH_PREFIX: &str = "/threads/";
 const MAX_REDIRECTS: usize = 3;
-const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
+/// Size cap for response bodies (and for pages read back from the
+/// verification browser, which are held to the same limit).
+pub(crate) const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_VERSION_CHARS: usize = 40;
 
@@ -67,6 +69,13 @@ pub struct ThreadCandidate {
     pub title: String,
     /// Canonical `https://f95zone.to/threads/<slug>/` address (already validated).
     pub url: String,
+}
+
+/// Whether an address string is an HTTPS address on F95Zone (see
+/// `is_f95_https`). Used to confine the verification browser (see
+/// `crate::webview`) to the site.
+pub fn is_f95_https_url(input: &str) -> bool {
+    Url::parse(input).is_ok_and(|url| is_f95_https(&url))
 }
 
 /// True for an HTTPS address on F95Zone with no embedded credentials and no unusual port.
@@ -303,21 +312,31 @@ fn blocked_page_error(error: String, sam_checked: bool) -> String {
 /// `is_upcoming_thread`). A stored or manually entered link to one of those
 /// must never be scraped for a version.
 fn fetch_thread_page(client: &Client, url: &Url) -> Result<ThreadInfo, String> {
-    let address = url.to_string();
     let response = client
         .get(url.clone())
         .send()
         .map_err(|e| format!("request failed: {e}"))?;
     let html = read_html_response(response)?;
-    let info = parse_thread_page(&html)?;
+    thread_info_from_html(&html, url.as_str())
+}
 
-    if is_translation_request(&info.title, &address) {
+/// Parses a fetched thread page (however it was fetched — HTTP, or the
+/// verification browser in `crate::webview` after the user passes the
+/// Cloudflare challenge), refusing threads that are not the game's own
+/// thread: translation requests, mods, and upcoming-game announcements
+/// (see `is_translation_request`, `is_mod_thread_page` and
+/// `is_upcoming_thread`). A stored or manually entered link to one of those
+/// must never be scraped for a version.
+pub fn thread_info_from_html(html: &str, address: &str) -> Result<ThreadInfo, String> {
+    let info = parse_thread_page(html)?;
+
+    if is_translation_request(&info.title, address) {
         return Err("That thread is a translation request, not a game thread".into());
     }
-    if is_mod_thread_page(&info.title, &html) {
+    if is_mod_thread_page(&info.title, html) {
         return Err("That thread is a mod, not a game thread".into());
     }
-    if is_upcoming_thread(&info.title, &address) {
+    if is_upcoming_thread(&info.title, address) {
         return Err("That thread is upcoming (unreleased), not a game thread".into());
     }
     Ok(info)
@@ -962,7 +981,9 @@ mod tests {
         build_client,
         fetch_thread,
         fetch_threads,
+        is_f95_https_url,
         normalize_thread_url,
+        thread_info_from_html,
         thread_id_from_url,
         parse_sam_versions,
         is_request_error,
@@ -1261,6 +1282,54 @@ mod tests {
         // Error status and garbage yield nothing.
         assert!(parse_sam_versions(r#"{"status":"error","msg":"Thread not found"}"#).is_empty());
         assert!(parse_sam_versions("not json").is_empty());
+    }
+
+    #[test]
+    fn fetched_html_yields_thread_info_and_rejects_non_game_threads() {
+        // The verification-browser path feeds rendered HTML through the same
+        // door as the HTTP fetch: a game page parses, a mod page is refused.
+        let game_html = r#"
+            <html><body>
+            <h1 class="p-title-value">Some Game [v9.9] [Dev]</h1>
+            <article class="message message-threadStarterPost"><div class="bbWrapper">
+            <b>Developer:</b> Dev<br><b>Version</b>: 1.2.3<br>
+            </div></article>
+            </body></html>
+        "#;
+        let info = thread_info_from_html(
+            game_html,
+            "https://f95zone.to/threads/some-game.42/",
+        )
+        .expect("a game page should parse");
+        assert_eq!(info.version.as_deref(), Some("1.2.3"));
+        assert!(info.title.contains("Some Game"));
+
+        let mod_html = r#"
+            <html><body>
+            <h1 class="p-title-value">Some Game [Seed Mod] [FINAL] [Someone]</h1>
+            <article class="message message-threadStarterPost"><div class="bbWrapper">
+            <b>Game/Creator:</b> Dev<br><b>Modder:</b> Someone<br>
+            </div></article>
+            </body></html>
+        "#;
+        assert_eq!(
+            thread_info_from_html(mod_html, "https://f95zone.to/threads/some-game-mod.43/")
+                .unwrap_err(),
+            "That thread is a mod, not a game thread"
+        );
+    }
+
+    #[test]
+    fn f95_https_allowlist_accepts_only_plain_f95_addresses() {
+        // The verification browser may only navigate within F95Zone over
+        // HTTPS (challenge subresources are not top-level navigations).
+        assert!(is_f95_https_url("https://f95zone.to/threads/game.1/"));
+        assert!(is_f95_https_url("https://www.f95zone.to/threads/game.1/?x=1"));
+        assert!(!is_f95_https_url("http://f95zone.to/threads/game.1/"));
+        assert!(!is_f95_https_url("https://f95zone.to.evil.example/threads/game.1/"));
+        assert!(!is_f95_https_url("https://user:pass@f95zone.to/threads/game.1/"));
+        assert!(!is_f95_https_url("https://f95zone.to:8443/threads/game.1/"));
+        assert!(!is_f95_https_url("not a url"));
     }
 
     #[test]

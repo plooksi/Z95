@@ -99,13 +99,28 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
         }
     }
 
+    // An active browser verification (see `crate::webview`) replaces the
+    // central page: egui only draws its header/instructions around the
+    // reserved rect, the native webview itself is placed by the app's
+    // `output_hook`. Controls stay outside that rect, so the webview
+    // (which sits above egui's surface) never covers anything clickable.
+    let mut cancel_verify = false;
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
                 .fill(p.layer)
                 .inner_margin(egui::Margin::same(24)),
         )
-        .show(ui, |ui| app.content(ui, &p));
+        .show(ui, |ui| {
+            if app.verify.is_some() && !app.settings_open {
+                cancel_verify = verify_page(app, ui, &p);
+            } else {
+                app.content(ui, &p);
+            }
+        });
+    if cancel_verify {
+        app.cancel_verify();
+    }
 
     show_toast(app, ui, &p);
 
@@ -159,6 +174,52 @@ pub(crate) fn suggested_thread_prompt(
         }
     });
     action
+}
+
+/// The browser-verification page (see `crate::webview`): header and
+/// instructions in egui around the rect reserved for the native webview,
+/// which the app's `output_hook` moves into place. Returns true when the
+/// user cancels (the caller then ends the session).
+fn verify_page(app: &mut App, ui: &mut egui::Ui, p: &Palette) -> bool {
+    let game_name = app
+        .verify
+        .as_ref()
+        .and_then(|session| {
+            app.library
+                .games
+                .iter()
+                .find(|game| game.id == session.game_id)
+        })
+        .map(|game| game.name.clone())
+        .unwrap_or_default();
+    let mut cancel = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new(format!("Verify {game_name} in browser"))
+                .size(18.0)
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if widgets::button(ui, p, icons::dismiss(), "Cancel", false, true).clicked() {
+                cancel = true;
+            }
+        });
+    });
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "If a Cloudflare check appears below, complete it — the thread then loads \
+             normally and this app reads it automatically. The page is only read, \
+             nothing is submitted or downloaded.",
+        )
+        .small()
+        .color(p.text_secondary),
+    );
+    ui.add_space(8.0);
+    // Above egui's surface: the native child window draws here and takes
+    // its own input (see `App::output_hook`).
+    ui.add(egui::EmbeddedView::new(crate::webview::view_id()).above());
+    cancel
 }
 
 /// The transient toast (batch-check summaries): a card hovering at the top
@@ -285,6 +346,9 @@ mod tests {
             search: String::new(),
             toast,
             updates_collapsed: false,
+            webview2_available: false,
+            embedded_views: None,
+            verify: None,
         };
         // Warm-up frame: egui areas position themselves from the previous
         // frame's rect, so an anchored area's first frame is not its

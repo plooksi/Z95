@@ -18,6 +18,10 @@ open = "5"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56.0"
+# Embedded browser for the Cloudflare-verification fallback (see webview.rs).
+# Windows-only: WebView2 is the backing engine there; the feature simply
+# reports unavailable elsewhere (and when the runtime is not installed).
+wry = "0.58"
 
 [build-dependencies]
 winres = "0.1"

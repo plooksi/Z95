@@ -10,16 +10,18 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32};
 
-use crate::model::{counted, now_unix, Game, Library, ScanReport};
+use crate::model::{counted, display_version, now_unix, Game, Library, ScanReport};
 use crate::settings::{Settings, ThemeChoice, WindowState};
 use crate::theme::{self, Mode};
+use crate::webview::BrowserView;
 use crate::widgets::Severity;
 use crate::worker::{CheckKind, CheckOutcome, CheckRequest, Worker};
-use crate::{f95, system};
+use crate::{f95, system, webview};
 
 /// How often watched folders are checked for renames, new folders and removals.
 const FOLDER_CHECK: Duration = Duration::from_secs(5);
@@ -29,6 +31,12 @@ const SYSTEM_POLL: Duration = Duration::from_secs(2);
 
 /// How long a toast notification stays up before it dismisses itself.
 const TOAST_DURATION: Duration = Duration::from_secs(5);
+
+/// How often the verification browser (see `webview`) is asked whether its
+/// page has got past the Cloudflare challenge yet, and how long a
+/// verification session may wait for the user before giving up.
+const VERIFY_POLL: Duration = Duration::from_millis(500);
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A transient notification hovering at the top of the window (see
 /// `ui::show_toast`). Every user-facing notification (`App::notify`) uses
@@ -59,8 +67,23 @@ pub(crate) enum DetailAction {
     RejectLink,
     ConfirmVersion,
     Open,
+    Verify,
     Forget,
     Close,
+}
+
+/// One in-flight browser verification (see `crate::webview`): the embedded
+/// browser showing one game's thread page, the slot its page-HTML answers
+/// land in, and the poll/timeout bookkeeping. At most one at a time — the
+/// user solves challenges one page at a time, and one solve usually
+/// clearances the shared profile for the next.
+pub(crate) struct VerifySession {
+    pub(crate) game_id: u64,
+    pub(crate) url: String,
+    pub(crate) view: BrowserView,
+    extracted: Arc<Mutex<Option<String>>>,
+    last_poll: Instant,
+    deadline: Instant,
 }
 
 /// Buffers for the details pane's editable fields, copied from the selected
@@ -156,6 +179,16 @@ pub(crate) struct App {
     /// Whether the updates-available table above the game list is collapsed
     /// to just its heading (session state, toggled by clicking the heading).
     pub(crate) updates_collapsed: bool,
+    /// Whether the WebView2 Runtime is installed (checked once at startup;
+    /// see `webview::runtime_available`). When false the browser-verification
+    /// action is disabled — never an install prompt: tracked-version checks
+    /// do not need a browser at all.
+    pub(crate) webview2_available: bool,
+    /// Handle to the root window for creating embedded views in it (see
+    /// `webview::BrowserView::create`); captured at startup.
+    pub(crate) embedded_views: Option<eframe::EmbeddedViews>,
+    /// The in-flight browser verification, if any (see `VerifySession`).
+    pub(crate) verify: Option<VerifySession>,
 }
 
 /// Games the onboarding prompt still needs to ask about: version not confirmed
@@ -221,6 +254,9 @@ impl App {
             search: String::new(),
             toast: None,
             updates_collapsed: false,
+            webview2_available: webview::runtime_available(),
+            embedded_views: Some(cc.embedded_views().clone()),
+            verify: None,
         };
         // Picks up folders renamed or added while the app was closed.
         app.sync_folders();
@@ -468,6 +504,168 @@ impl App {
         self.submit_check(CheckKind::Thread { id, url })
     }
 
+    /// Opens the verification browser on a game's thread page (see
+    /// `crate::webview`): the user gets the page past Cloudflare's challenge
+    /// in-app, then `poll_verify` reads the rendered page back and applies
+    /// it like any other check result. Offered only for blocked checks and
+    /// only when the WebView2 Runtime is present (`webview2_available`);
+    /// tracked games never need it. The game's previous error is left in
+    /// place until the outcome replaces it, so cancelling restores the
+    /// explanation the user came in with.
+    pub(crate) fn start_verify(&mut self, id: u64) {
+        if self.verify.is_some() || !self.webview2_available {
+            return;
+        }
+        let url = {
+            let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+                return;
+            };
+            if game.busy || game.finding_link {
+                return;
+            }
+            let Some(url) = f95::normalize_thread_url(&game.thread_url) else {
+                game.error = Some("The thread URL must be an F95Zone thread address".into());
+                return;
+            };
+            url
+        };
+        let Some(parent) = self.embedded_views.as_ref() else {
+            self.notify(
+                Severity::Error,
+                "Browser verification is unavailable".to_string(),
+            );
+            return;
+        };
+        match BrowserView::create(parent, &url) {
+            Ok(view) => {
+                if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+                    game.busy = true;
+                }
+                let now = Instant::now();
+                self.verify = Some(VerifySession {
+                    game_id: id,
+                    url,
+                    view,
+                    extracted: Arc::new(Mutex::new(None)),
+                    last_poll: now,
+                    deadline: now + VERIFY_TIMEOUT,
+                });
+            }
+            Err(e) => self.notify(Severity::Error, e),
+        }
+    }
+
+    /// Abandons an in-flight verification, leaving the game's previous
+    /// error untouched.
+    pub(crate) fn cancel_verify(&mut self) {
+        if let Some(session) = self.verify.take()
+            && let Some(game) = self.library.games.iter_mut().find(|g| g.id == session.game_id)
+        {
+            game.busy = false;
+        }
+    }
+
+    /// Ends a verification with an error on its game (and a toast).
+    fn fail_verify(&mut self, id: u64, message: String) {
+        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+            game.busy = false;
+            game.error = Some(message.clone());
+        }
+        self.notify(Severity::Error, message);
+    }
+
+    /// Applies a verified thread page to its game, mirroring how
+    /// `poll_results` applies a worker check (including retaining a stored
+    /// title when the result carries none — never the case here, where the
+    /// page was read whole, but the rule is the same).
+    fn apply_verified_thread(&mut self, id: u64, info: f95::ThreadInfo) {
+        let f95::ThreadInfo { title, version } = info;
+        let missing = version.is_none();
+        let shown = version.as_deref().map(display_version);
+        let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+            return;
+        };
+        game.busy = false;
+        if !title.is_empty() {
+            game.thread_title = title;
+        }
+        game.last_checked = Some(now_unix());
+        match version {
+            Some(version) => {
+                game.latest_version = Some(version);
+                game.error = None;
+            }
+            None => game.error = Some("No version found on the verified thread page".into()),
+        }
+        self.persist();
+        if missing {
+            self.notify(
+                Severity::Warning,
+                "Thread verified, but no version was found on its page".to_string(),
+            );
+        } else if let Some(shown) = shown {
+            self.notify(
+                Severity::Success,
+                format!("Thread verified — latest version {shown}"),
+            );
+        }
+    }
+
+    /// Drives an in-flight verification: pulls any page HTML the browser
+    /// has handed back, asks again on the poll cadence while the challenge
+    /// is still up, and times the session out. Called every frame from
+    /// `logic`; keeps the UI waking at the poll cadence while active.
+    fn poll_verify(&mut self, ctx: &egui::Context) {
+        // A landed answer: the JSON-quoted page HTML ("" while the
+        // challenge is still showing), size-capped like an HTTP body.
+        let ready_html = self
+            .verify
+            .as_ref()
+            .and_then(|session| session.extracted.lock().ok())
+            .and_then(|mut slot| slot.take())
+            .and_then(|raw| serde_json::from_str::<String>(&raw).ok())
+            .filter(|html| !html.is_empty());
+        if let Some(html) = ready_html {
+            let session = self.verify.take().expect("verify checked above");
+            if html.len() as u64 > f95::MAX_BODY_BYTES {
+                self.fail_verify(session.game_id, "The verified page was too large to read".into());
+            } else {
+                match f95::thread_info_from_html(&html, &session.url) {
+                    Ok(info) => self.apply_verified_thread(session.game_id, info),
+                    Err(e) => self.fail_verify(session.game_id, e),
+                }
+            }
+            return;
+        }
+
+        if self
+            .verify
+            .as_ref()
+            .is_some_and(|session| Instant::now() >= session.deadline)
+        {
+            let session = self.verify.take().expect("verify checked above");
+            self.fail_verify(
+                session.game_id,
+                "Browser verification timed out — the thread page never loaded. \
+                 Try again, or open the thread in your browser."
+                    .into(),
+            );
+            return;
+        }
+
+        let Some(session) = &mut self.verify else {
+            return;
+        };
+        ctx.request_repaint_after(VERIFY_POLL);
+        let now = Instant::now();
+        if now.duration_since(session.last_poll) >= VERIFY_POLL {
+            session.last_poll = now;
+            let extracted = session.extracted.clone();
+            let url = session.url.clone();
+            session.view.request_page_html(extracted, &url);
+        }
+    }
+
     /// Searches for this game's F95Zone thread by name and, on a confident
     /// match, fills in its thread URL (see `poll_results`). Returns false when
     /// a search is already running for the game or it has no usable name.
@@ -711,6 +909,9 @@ impl App {
             DetailAction::Check => {
                 self.check_game(id);
             }
+            DetailAction::Verify => {
+                self.start_verify(id);
+            }
             DetailAction::ConfirmLink => {
                 if self.save_edit(id) {
                     self.confirm_found_link(id);
@@ -918,6 +1119,7 @@ impl eframe::App for App {
         // The custom window frame is drawn in `ui` and set once at creation; nothing
         // toggles decorations or touches native window styles at run time.
         self.poll_results();
+        self.poll_verify(ctx);
         self.capture_window(ctx);
 
         // Renames, new folders and removals are picked up while the app is open.
@@ -942,6 +1144,39 @@ impl eframe::App for App {
         let accent = self.effective_accent();
         let p = theme::palette(self.mode, accent);
         crate::ui::shell(self, ui, p);
+    }
+
+    /// Moves the verification browser into the rect the UI reserved for it
+    /// this pass (see `webview::view_id`), hiding it whenever that rect was
+    /// not shown (no session, or the pane off screen). Rects arrive rounded
+    /// to physical pixels; scaled back to physical units for the child
+    /// window. Note the placement is *above* egui's surface, so anything
+    /// egui paints over the rect itself (a toast drifting over the pane)
+    /// is covered by the webview — the pane keeps its own controls outside
+    /// the rect, so nothing interactive is ever under it.
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        let Some(session) = &self.verify else {
+            return;
+        };
+        let scale = ctx.pixels_per_point();
+        match output
+            .platform_output
+            .embedded_views
+            .iter()
+            .find(|view| view.id == webview::view_id())
+        {
+            Some(view) => {
+                let rect = view.visible;
+                session.view.set_bounds_physical(
+                    (rect.min.x * scale).round() as i32,
+                    (rect.min.y * scale).round() as i32,
+                    (rect.width() * scale).round().max(0.0) as u32,
+                    (rect.height() * scale).round().max(0.0) as u32,
+                );
+                session.view.set_visible(true);
+            }
+            None => session.view.set_visible(false),
+        }
     }
 }
 

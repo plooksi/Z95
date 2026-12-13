@@ -169,6 +169,29 @@ impl App {
                 }
                 if let Some(err) = &game.error {
                     ui.label(RichText::new(err.as_str()).color(p.error));
+                    // A Cloudflare-blocked page scrape (the tracker had no
+                    // version for this thread either) can be retried through
+                    // the embedded verification browser, where the user
+                    // passes the challenge in-app. Disabled — never an
+                    // install prompt — when the WebView2 Runtime is absent.
+                    if err.contains("403") || err.contains("Cloudflare") {
+                        ui.add_space(6.0);
+                        let can_verify =
+                            self.webview2_available && self.verify.is_none() && !game.busy;
+                        let hover = if self.webview2_available {
+                            "Open the thread in an embedded browser, pass the Cloudflare \
+                             check there, and the page is read automatically."
+                        } else {
+                            "Needs the Microsoft Edge WebView2 Runtime (built into modern \
+                             Windows 10/11), which is not installed on this PC."
+                        };
+                        if widgets::button(ui, p, icons::open(), "Verify in browser", false, can_verify)
+                            .on_hover_text(hover)
+                            .clicked()
+                        {
+                            action = Some(DetailAction::Verify);
+                        }
+                    }
                 }
                 if game.has_update() {
                     ui.label(RichText::new("An update is available.").color(p.accent_text));

@@ -22,6 +22,7 @@ mod settings;
 mod system;
 mod theme;
 mod ui;
+mod webview;
 mod widgets;
 mod worker;
 

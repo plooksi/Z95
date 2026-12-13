@@ -20,6 +20,18 @@ pub fn app_dir() -> PathBuf {
         .join("z95")
 }
 
+/// The WebView2 profile folder for the verification browser (see
+/// `crate::webview`): its cookies (including Cloudflare clearance) and cache
+/// live here between runs. Deliberately under the *local* app-data folder,
+/// not the roaming one — a browser profile is per-machine cache, and roaming
+/// it would be both wrong (clearance is bound to this machine) and heavy.
+pub fn webview_profile_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(app_dir)
+        .join("z95")
+        .join("webview2-profile")
+}
+
 fn load_json<T: DeserializeOwned + Default>(file: &str) -> T {
     fs::read_to_string(app_dir().join(file))
         .ok()
