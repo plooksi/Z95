@@ -8,7 +8,7 @@
 //! lives in the `ui` module; the `eframe::App::ui` hook here just hands the
 //! frame to `ui::shell`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,6 +37,16 @@ const TOAST_DURATION: Duration = Duration::from_secs(5);
 /// verification session may wait for the user before giving up.
 const VERIFY_POLL: Duration = Duration::from_millis(500);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// How long a challenge (Cloudflare interstitial / DuckDuckGo bot-check)
+/// must be showing *continuously* in a hidden browser session before the
+/// window is shown for the user to solve it. A blocked plain-HTTP request
+/// usually means nothing more than "wrong user-agent": the embedded
+/// browser's regular profile often loads the page outright, or passes an
+/// automatic JavaScript challenge, within this window — and then the
+/// session completes without the window ever appearing. Only a challenge
+/// that persists this long is actually stuck (see `webview`'s probes).
+const CHALLENGE_SHOW_DELAY: Duration = Duration::from_secs(6);
 
 /// Setting this environment variable (to anything) opens a demo
 /// verification session on a sample thread at startup, so the verification
@@ -84,21 +94,60 @@ pub(crate) enum DetailAction {
     RejectLink,
     ConfirmVersion,
     Open,
-    Verify,
     Forget,
     Close,
 }
 
+/// What an in-flight browser session is for (see `crate::webview`): reading
+/// one game's *thread page* past Cloudflare's challenge, or reading
+/// DuckDuckGo's *search results* past its bot check after the plain HTTP
+/// search was blocked (`f95::is_search_blocked_error`). The two differ in
+/// where the browser may navigate, what counts as "ready", and what a
+/// successful read produces (a thread check result vs. search candidates
+/// to verify).
+#[derive(Clone)]
+pub(crate) enum VerifyKind {
+    Thread,
+    /// A find-thread-link search for the game named by the session's game
+    /// id, searched under this name (the details pane's typed name if there
+    /// was one, else the saved name — mirroring the HTTP search).
+    Search { name: String },
+}
+
+/// A blocked operation waiting for its turn in the embedded browser (see
+/// `poll_results`): a thread check whose page Cloudflare challenged, or a
+/// thread-link search DuckDuckGo blocked. Sessions run one at a time;
+/// completing (or failing) one starts the next, and cancelling one drops
+/// the whole queue.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum QueuedVerify {
+    Thread { id: u64 },
+    Search { id: u64, name: String },
+}
+
 /// One in-flight browser verification (see `crate::webview`): the embedded
-/// browser showing one game's thread page, the slot its page-HTML answers
-/// land in, and the poll/timeout bookkeeping. At most one at a time — the
-/// user solves challenges one page at a time, and one solve usually
-/// clearances the shared profile for the next.
+/// browser showing one page, the slot its page-HTML answers land in, and
+/// the poll/timeout bookkeeping. At most one at a time — the user solves
+/// challenges one page at a time, and one solve usually clearances the
+/// shared profile for the next.
 pub(crate) struct VerifySession {
     pub(crate) game_id: u64,
     pub(crate) url: String,
+    pub(crate) kind: VerifyKind,
     pub(crate) view: BrowserView,
     extracted: Arc<Mutex<Option<String>>>,
+    /// Slot for probe answers (`ready` / `challenge` / `loading`, see
+    /// `crate::webview`), driving the hidden-first flow below.
+    probe: Arc<Mutex<Option<String>>>,
+    /// Whether the native window has been shown to the user. Sessions
+    /// start hidden and are only shown once a challenge has persisted
+    /// for `CHALLENGE_SHOW_DELAY` (see `poll_verify`); a session whose
+    /// page becomes ready on its own never shows at all. The demo
+    /// session starts shown, since inspecting it is its whole point.
+    pub(crate) shown: bool,
+    /// When the current continuous challenge observation started (reset
+    /// whenever the probe stops reporting `challenge`).
+    challenge_since: Option<Instant>,
     last_poll: Instant,
     deadline: Instant,
 }
@@ -116,13 +165,24 @@ pub(crate) struct EditBuffers {
 
 /// State of the full-screen version-confirmation onboarding page. Opened at
 /// launch when unconfirmed, never-asked games exist, and reopenable from
-/// Settings for games discovered since. Leaving it unfinished — via the
+/// Settings over all unconfirmed games (previously skipped ones included,
+/// for that showing only). Leaving it unfinished — via the
 /// page's "Not now", or by closing the app — simply defers the remaining
 /// games to the next launch; only confirming or skipping (per game, or
 /// "Skip all") changes their persisted state.
 #[derive(Default)]
 pub(crate) struct OnboardingState {
     pub(crate) open: bool,
+    /// Whether this showing also asks about games skipped on a previous
+    /// showing ("Handle all unconfirmed games" in Settings). Session-only:
+    /// never persisted, so a showing started this way and then deferred
+    /// does not re-ask about skipped games at the next launch — they go
+    /// back to being skipped-for-good unless the user asks again.
+    pub(crate) include_skipped: bool,
+    /// Incremented on every `start`, so the progress bar's animation (keyed
+    /// by run) begins each showing from zero instead of sweeping back from
+    /// the previous run's final value.
+    pub(crate) run_id: u64,
     /// How many games have been confirmed/skipped on the current page showing,
     /// for the progress bar (total = answered + remaining).
     pub(crate) answered: usize,
@@ -203,26 +263,66 @@ pub(crate) struct App {
     /// to just its heading (session state, toggled by clicking the heading).
     pub(crate) updates_collapsed: bool,
     /// Whether the WebView2 Runtime is installed (checked once at startup;
-    /// see `webview::runtime_available`). When false the browser-verification
-    /// action is disabled — never an install prompt: tracked-version checks
-    /// do not need a browser at all.
+    /// see `webview::runtime_available`). When false blocked checks/searches
+    /// simply keep their plain HTTP error — never an install prompt:
+    /// tracked-version checks do not need a browser at all.
     pub(crate) webview2_available: bool,
     /// Handle to the root window for creating embedded views in it (see
     /// `webview::BrowserView::create`); captured at startup.
     pub(crate) embedded_views: Option<eframe::EmbeddedViews>,
     /// The in-flight browser verification, if any (see `VerifySession`).
     pub(crate) verify: Option<VerifySession>,
+    /// Blocked checks/searches waiting for the browser, in the order they
+    /// were blocked (see `QueuedVerify`). Drained automatically by
+    /// `poll_verify` whenever no session is active.
+    pub(crate) verify_queue: VecDeque<QueuedVerify>,
+    /// Set when the user cancels a browser session: no further automatic
+    /// browser sessions are opened (and the queue is dropped) until the
+    /// user next initiates a check or search themselves.
+    pub(crate) auto_verify_suppressed: bool,
 }
 
 /// Games the onboarding prompt still needs to ask about: version not confirmed
 /// and not previously skipped (a skipped game is never asked again). In library
 /// order, so the prompt works through them alphabetically.
 pub(crate) fn onboarding_candidates(games: &[Game]) -> Vec<u64> {
+    onboarding_candidates_for(games, false)
+}
+
+/// The games an onboarding showing asks about: every unconfirmed game, plus
+/// — only when the user explicitly asked to handle *all* unconfirmed games
+/// (`include_skipped`, from Settings) — the ones skipped on a previous
+/// showing. The automatic launch showing never includes skipped games.
+pub(crate) fn onboarding_candidates_for(games: &[Game], include_skipped: bool) -> Vec<u64> {
     games
         .iter()
-        .filter(|g| !g.version_confirmed && !g.onboarding_skipped)
+        .filter(|g| !g.version_confirmed && (include_skipped || !g.onboarding_skipped))
         .map(|g| g.id)
         .collect()
+}
+
+impl OnboardingState {
+    /// Opens a fresh onboarding showing: progress and form buffers reset,
+    /// and `include_skipped` decides whether previously skipped games are
+    /// asked about again this time (see `onboarding_candidates_for`).
+    pub(crate) fn start(&mut self, include_skipped: bool) {
+        self.open = true;
+        self.include_skipped = include_skipped;
+        self.run_id = self.run_id.wrapping_add(1);
+        self.answered = 0;
+        self.current = None;
+    }
+
+    /// The queue this showing works through (see
+    /// `onboarding_candidates_for`): the demo games in demo mode, else the
+    /// library's.
+    pub(crate) fn queue(&self, library_games: &[Game]) -> Vec<u64> {
+        if self.demo.is_empty() {
+            onboarding_candidates_for(library_games, self.include_skipped)
+        } else {
+            onboarding_candidates_for(&self.demo, self.include_skipped)
+        }
+    }
 }
 
 /// Synthetic games for the onboarding demo mode (see `DEMO_ONBOARDING_ENV`):
@@ -245,6 +345,7 @@ pub(crate) fn demo_onboarding_games() -> Vec<Game> {
         onboarding_skipped: false,
         busy: false,
         finding_link: false,
+        pending_search_name: None,
         pending_thread_url: None,
         pending_thread_title: None,
         error: None,
@@ -319,6 +420,8 @@ impl App {
             webview2_available: webview::runtime_available(),
             embedded_views: Some(cc.embedded_views().clone()),
             verify: None,
+            verify_queue: Default::default(),
+            auto_verify_suppressed: false,
         };
         // Picks up folders renamed or added while the app was closed.
         app.sync_folders();
@@ -576,37 +679,16 @@ impl App {
         let Some(url) = self.prepare_thread_check(id) else {
             return false;
         };
+        // The user initiated this themselves: any earlier cancel's
+        // suppression of automatic browser sessions no longer applies.
+        self.auto_verify_suppressed = false;
         self.submit_check(CheckKind::Thread { id, url })
     }
 
-    /// Opens the verification browser on a game's stored thread page (see
-    /// `crate::webview`): the user gets the page past Cloudflare's challenge
-    /// in-app, then `poll_verify` reads the rendered page back and applies
-    /// it like any other check result. Offered only for blocked checks and
-    /// only when the WebView2 Runtime is present (`webview2_available`);
-    /// tracked games never need it. The game's previous error is left in
-    /// place until the outcome replaces it, so cancelling restores the
-    /// explanation the user came in with.
-    pub(crate) fn start_verify(&mut self, id: u64) {
-        let Some(url) = self
-            .library
-            .games
-            .iter()
-            .find(|g| g.id == id)
-            .map(|game| game.thread_url.clone())
-        else {
-            return;
-        };
-        self.start_verify_url(id, &url);
-    }
-
-    /// `start_verify` for a thread address that has not been stored yet —
-    /// the onboarding form's URL field, so a typed link can be verified
-    /// (and, on a tracker miss, read at all) before it is confirmed into
-    /// the game. An invalid address lands in the game's error (shown under
-    /// the form) plus a toast, exactly like the form's own validation. In
-    /// demo mode the button that leads here is disabled, so this never
-    /// operates on demo games.
+    /// Opens the verification browser on a game's thread page (see
+    /// `crate::webview`) for a queued blocked check (see
+    /// `start_next_queued_verify`): an invalid address lands in the game's
+    /// error plus a toast and opens nothing.
     pub(crate) fn start_verify_url(&mut self, id: u64, url: &str) {
         if self.verify.is_some() || !self.webview2_available {
             return;
@@ -626,13 +708,109 @@ impl App {
             };
             normalized
         };
-        self.begin_verify(id, normalized);
+        self.begin_verify(id, normalized, VerifyKind::Thread);
+    }
+
+    /// Opens the embedded browser on the DuckDuckGo search page for `name`
+    /// (see `crate::webview`) for a queued blocked search (see
+    /// `start_next_queued_verify`): the user passes DuckDuckGo's bot check
+    /// there if one is shown, `poll_verify` reads the results page back,
+    /// and the candidates are verified and suggested exactly like an HTTP
+    /// search's — the search the user started simply continues, with no
+    /// manual navigation. The game's blocked-search error is left in
+    /// place until the outcome replaces it, so cancelling restores the
+    /// explanation the user came in with. Inert without the WebView2
+    /// Runtime, and in the onboarding demo (whose games are not real and
+    /// whose link search is disabled).
+    pub(crate) fn start_search_verify(&mut self, id: u64, name: &str) {
+        if self.verify.is_some() || !self.webview2_available {
+            return;
+        }
+        if self.onboarding.demo.iter().any(|g| g.id == id) {
+            return;
+        }
+        let name = name.trim();
+        {
+            let Some(game) = self.onboarding_game_mut(id) else {
+                return;
+            };
+            if game.busy || game.finding_link {
+                return;
+            }
+            if name.is_empty() {
+                let message = "Give the game a name first, then their thread can be searched for";
+                game.error = Some(message.into());
+                self.notify(Severity::Error, message);
+                return;
+            }
+        }
+        let url = match f95::search_url(name) {
+            Ok(url) => url.to_string(),
+            Err(e) => {
+                self.notify(Severity::Error, e);
+                return;
+            }
+        };
+        self.begin_verify(id, url, VerifyKind::Search { name: name.to_string() });
+    }
+
+    /// Queues a blocked operation for automatic resumption in the browser
+    /// (see `QueuedVerify`): a duplicate of an already-queued item is
+    /// dropped. Nothing is queued without the WebView2 Runtime, or while
+    /// the user has cancelled automatic sessions (see
+    /// `auto_verify_suppressed`).
+    fn enqueue_verify(&mut self, request: QueuedVerify) {
+        if !self.webview2_available || self.auto_verify_suppressed {
+            return;
+        }
+        if !self.verify_queue.contains(&request) {
+            self.verify_queue.push_back(request);
+        }
+    }
+
+    /// Starts the next queued blocked operation in the browser, if no
+    /// session is active. Called every frame from `poll_verify`, so a
+    /// completion/failure hands straight over to the next queued item and
+    /// a queue formed while a session ran starts when it ends. Items that
+    /// can no longer start (game forgotten, address since invalidated, no
+    /// window to create a browser in) are dropped in favour of the next.
+    fn start_next_queued_verify(&mut self) {
+        if self.verify.is_some() || self.auto_verify_suppressed {
+            return;
+        }
+        if !self.webview2_available {
+            self.verify_queue.clear();
+            return;
+        }
+        while let Some(request) = self.verify_queue.pop_front() {
+            match &request {
+                QueuedVerify::Thread { id } => {
+                    let Some(url) = self
+                        .library
+                        .games
+                        .iter()
+                        .find(|g| g.id == *id)
+                        .map(|g| g.thread_url.clone())
+                    else {
+                        continue;
+                    };
+                    self.start_verify_url(*id, &url);
+                }
+                QueuedVerify::Search { id, name } => self.start_search_verify(*id, name),
+            }
+            if self.verify.is_some() {
+                break;
+            }
+        }
     }
 
     /// Creates the browser for a verification of `url` on behalf of game
-    /// `id` (0 for the demo session, which has no game to mark busy) and
-    /// installs it as the active session. Reports creation failure by toast.
-    fn begin_verify(&mut self, id: u64, url: String) {
+    /// `id` (0 for the demo session, which has no game to mark) for the
+    /// given `kind`, and installs it as the active session. A thread
+    /// session marks the game busy, a search session marks it finding a
+    /// link — the states their `poll_verify` outcomes clear. Reports
+    /// creation failure by toast.
+    fn begin_verify(&mut self, id: u64, url: String, kind: VerifyKind) {
         let Some(parent) = self.embedded_views.as_ref() else {
             self.notify(
                 Severity::Error,
@@ -640,17 +818,28 @@ impl App {
             );
             return;
         };
-        match BrowserView::create(parent, &url) {
+        let created = match &kind {
+            VerifyKind::Thread => BrowserView::create(parent, &url),
+            VerifyKind::Search { .. } => BrowserView::create_search(parent, &url),
+        };
+        match created {
             Ok(view) => {
                 if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
-                    game.busy = true;
+                    match &kind {
+                        VerifyKind::Thread => game.busy = true,
+                        VerifyKind::Search { .. } => game.finding_link = true,
+                    }
                 }
                 let now = Instant::now();
                 self.verify = Some(VerifySession {
                     game_id: id,
                     url,
+                    kind,
                     view,
                     extracted: Arc::new(Mutex::new(None)),
+                    probe: Arc::new(Mutex::new(None)),
+                    shown: false,
+                    challenge_since: None,
                     last_poll: now,
                     deadline: now + VERIFY_TIMEOUT,
                 });
@@ -667,16 +856,27 @@ impl App {
         if self.verify.is_some() || !self.webview2_available {
             return;
         }
-        self.begin_verify(0, DEMO_VERIFY_URL.to_string());
+        self.begin_verify(0, DEMO_VERIFY_URL.to_string(), VerifyKind::Thread);
+        // The demo exists to inspect the pane, so it starts shown instead
+        // of waiting out the hidden-first challenge delay.
+        if let Some(session) = &mut self.verify {
+            session.shown = true;
+        }
     }
 
     /// Abandons an in-flight verification, leaving the game's previous
-    /// error untouched.
+    /// error untouched. Cancelling also drops every queued blocked
+    /// operation and suppresses further automatic sessions until the user
+    /// next initiates a check or search (see `auto_verify_suppressed`) —
+    /// a cancel means "stop opening the browser", not "skip this one".
     pub(crate) fn cancel_verify(&mut self) {
+        self.verify_queue.clear();
+        self.auto_verify_suppressed = true;
         if let Some(session) = self.verify.take()
             && let Some(game) = self.library.games.iter_mut().find(|g| g.id == session.game_id)
         {
             game.busy = false;
+            game.finding_link = false;
         }
     }
 
@@ -684,6 +884,7 @@ impl App {
     fn fail_verify(&mut self, id: u64, message: String) {
         if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
             game.busy = false;
+            game.finding_link = false;
             game.error = Some(message.clone());
         }
         self.notify(Severity::Error, message);
@@ -730,11 +931,76 @@ impl App {
         }
     }
 
+    /// Applies a search-results page read back from the browser (the user
+    /// passed DuckDuckGo's bot check in-app; see `start_search_verify`):
+    /// parses its candidates and hands them to the worker for the same
+    /// verification an HTTP search's candidates get, so a confident match
+    /// arrives as the usual confirm-before-storing suggestion via
+    /// `poll_results`. The game stays `finding_link` throughout — submitted
+    /// here, cleared by that result. A still-blocked or result-less page
+    /// fails plainly on the game instead.
+    fn apply_browser_search(&mut self, id: u64, name: &str, html: &str) {
+        if f95::search_was_blocked(html) {
+            self.fail_verify(
+                id,
+                format!(
+                    "{} (bot check) — try again later, or enter the thread URL manually",
+                    f95::SEARCH_BLOCKED_PREFIX
+                ),
+            );
+            return;
+        }
+        let candidates = f95::parse_search_results(html);
+        if candidates.is_empty() {
+            self.fail_verify(
+                id,
+                "DuckDuckGo returned no usable F95Zone thread results — \
+                 enter the thread URL manually"
+                    .into(),
+            );
+            return;
+        }
+        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+            game.busy = false;
+            game.finding_link = true;
+        }
+        self.submit_check(CheckKind::VerifyCandidates {
+            id,
+            name: name.to_string(),
+            candidates,
+        });
+    }
+
     /// Drives an in-flight verification: pulls any page HTML the browser
     /// has handed back, asks again on the poll cadence while the challenge
     /// is still up, and times the session out. Called every frame from
     /// `logic`; keeps the UI waking at the poll cadence while active.
     fn poll_verify(&mut self, ctx: &egui::Context) {
+        // Resume the next blocked operation in the browser, if any is
+        // queued and no session is active.
+        self.start_next_queued_verify();
+        // Hidden-first bookkeeping: show the window only once a challenge
+        // has been reported continuously for `CHALLENGE_SHOW_DELAY`. Any
+        // other probe answer (`ready`/`loading`) resets the clock, so a
+        // transient interstitial the browser clears by itself never
+        // surfaces a window.
+        let probe_answer = self
+            .verify
+            .as_ref()
+            .and_then(|session| session.probe.lock().ok())
+            .and_then(|mut slot| slot.take())
+            .and_then(|raw| serde_json::from_str::<String>(&raw).ok());
+        if let (Some(answer), Some(session)) = (probe_answer, self.verify.as_mut()) {
+            let now = Instant::now();
+            if answer == "challenge" {
+                let since = *session.challenge_since.get_or_insert(now);
+                if now.duration_since(since) >= CHALLENGE_SHOW_DELAY {
+                    session.shown = true;
+                }
+            } else {
+                session.challenge_since = None;
+            }
+        }
         // A landed answer: the JSON-quoted page HTML ("" while the
         // challenge is still showing), size-capped like an HTTP body.
         let ready_html = self
@@ -747,11 +1013,22 @@ impl App {
         if let Some(html) = ready_html {
             let session = self.verify.take().expect("verify checked above");
             if html.len() as u64 > f95::MAX_BODY_BYTES {
-                self.fail_verify(session.game_id, "The verified page was too large to read".into());
+                let message = match &session.kind {
+                    VerifyKind::Thread => "The verified page was too large to read",
+                    VerifyKind::Search { .. } => "The search results page was too large to read",
+                };
+                self.fail_verify(session.game_id, message.into());
             } else {
-                match f95::thread_info_from_html(&html, &session.url) {
-                    Ok(info) => self.apply_verified_thread(session.game_id, info),
-                    Err(e) => self.fail_verify(session.game_id, e),
+                match &session.kind {
+                    VerifyKind::Thread => {
+                        match f95::thread_info_from_html(&html, &session.url) {
+                            Ok(info) => self.apply_verified_thread(session.game_id, info),
+                            Err(e) => self.fail_verify(session.game_id, e),
+                        }
+                    }
+                    VerifyKind::Search { name } => {
+                        self.apply_browser_search(session.game_id, name, &html);
+                    }
                 }
             }
             return;
@@ -763,12 +1040,17 @@ impl App {
             .is_some_and(|session| Instant::now() >= session.deadline)
         {
             let session = self.verify.take().expect("verify checked above");
-            self.fail_verify(
-                session.game_id,
-                "Browser verification timed out — the thread page never loaded. \
-                 Try again, or open the thread in your browser."
-                    .into(),
-            );
+            let message = match &session.kind {
+                VerifyKind::Thread => {
+                    "Browser verification timed out — the thread page never loaded. \
+                     Try again, or open the thread in your browser."
+                }
+                VerifyKind::Search { .. } => {
+                    "Browser search timed out — the DuckDuckGo results never loaded. \
+                     Try again, or enter the thread URL manually."
+                }
+            };
+            self.fail_verify(session.game_id, message.into());
             return;
         }
 
@@ -780,8 +1062,18 @@ impl App {
         if now.duration_since(session.last_poll) >= VERIFY_POLL {
             session.last_poll = now;
             let extracted = session.extracted.clone();
-            let url = session.url.clone();
-            session.view.request_page_html(extracted, &url);
+            let probe = session.probe.clone();
+            match &session.kind {
+                VerifyKind::Thread => {
+                    let url = session.url.clone();
+                    session.view.request_page_html(extracted, &url);
+                    session.view.request_thread_probe(probe, &url);
+                }
+                VerifyKind::Search { .. } => {
+                    session.view.request_search_html(extracted);
+                    session.view.request_search_probe(probe);
+                }
+            }
         }
     }
 
@@ -802,8 +1094,14 @@ impl App {
                 return false;
             }
             game.finding_link = true;
+            // Remember the exact name searched under (it may be the details
+            // pane's typed name, not the saved one): if DuckDuckGo blocks
+            // this search, `poll_results` resumes it in the browser under
+            // the same name, automatically.
+            game.pending_search_name = Some(name.to_string());
             game.error = None;
         }
+        self.auto_verify_suppressed = false;
         self.submit_check(CheckKind::FindThread {
             id,
             name: name.to_string(),
@@ -893,6 +1191,7 @@ impl App {
             .collect();
         let count = threads.len();
         if !threads.is_empty() {
+            self.auto_verify_suppressed = false;
             self.pending += threads.len();
             self.worker
                 .submit(CheckRequest { kind: CheckKind::Threads { threads } });
@@ -1011,6 +1310,23 @@ impl App {
         }
     }
 
+    /// The name a details-pane link search (HTTP or browser) runs under:
+    /// the name as currently typed in the pane if there is one, else the
+    /// saved name.
+    fn detail_search_name(&self, id: u64) -> String {
+        let typed = self.edit.name.trim().to_string();
+        if !typed.is_empty() {
+            typed
+        } else {
+            self.library
+                .games
+                .iter()
+                .find(|g| g.id == id)
+                .map(|g| g.name.clone())
+                .unwrap_or_default()
+        }
+    }
+
     pub(crate) fn handle_detail(&mut self, id: u64, action: DetailAction) {
         match action {
             DetailAction::Save => {
@@ -1028,9 +1344,6 @@ impl App {
             DetailAction::Check => {
                 self.check_game(id);
             }
-            DetailAction::Verify => {
-                self.start_verify(id);
-            }
             DetailAction::ConfirmLink => {
                 if self.save_edit(id) {
                     self.confirm_found_link(id);
@@ -1038,19 +1351,7 @@ impl App {
             }
             DetailAction::RejectLink => self.reject_found_link(id),
             DetailAction::FindLink => {
-                // Search by the name as currently typed in the details pane if
-                // there is one, else by the saved name.
-                let typed = self.edit.name.trim().to_string();
-                let name = if typed.is_empty() {
-                    self.library
-                        .games
-                        .iter()
-                        .find(|g| g.id == id)
-                        .map(|g| g.name.clone())
-                        .unwrap_or_default()
-                } else {
-                    typed
-                };
+                let name = self.detail_search_name(id);
                 self.find_thread_link(id, &name);
             }
             DetailAction::Open => {
@@ -1075,9 +1376,18 @@ impl App {
     /// Applies results the background worker has finished since the last frame.
     /// Thread checks and thread-link searches share the worker; link finds are
     /// reported on their own and do not count towards a checking batch.
+    ///
+    /// A result that failed only because a bot check stopped the HTTP
+    /// request — DuckDuckGo blocking the search, or Cloudflare challenging
+    /// the thread page — is queued to resume automatically in the embedded
+    /// browser, where the user passes the check; the operation then
+    /// completes on its own. (Cancelling a session suppresses this until
+    /// the user next initiates a check/search; see
+    /// `auto_verify_suppressed`.)
     fn poll_results(&mut self) {
         let mut thread_finished = 0;
         let mut found_count = 0;
+        let mut escalations: Vec<QueuedVerify> = Vec::new();
 
         while let Some(resp) = self.worker.try_recv() {
             self.pending = self.pending.saturating_sub(1);
@@ -1087,6 +1397,7 @@ impl App {
                 continue;
             };
             let was_finding = game.finding_link;
+            let search_name = game.pending_search_name.take();
             game.busy = false;
             game.finding_link = false;
 
@@ -1122,6 +1433,19 @@ impl App {
                     found_count += 1;
                 }
                 Err(e) => {
+                    // Bot-check failures resume automatically in the
+                    // browser (queued now, started by `poll_verify`):
+                    // a blocked link search under the name it was
+                    // submitted with, a challenged thread page for its
+                    // check. Everything else is just reported below.
+                    if was_finding && f95::is_search_blocked_error(&e) {
+                        escalations.push(QueuedVerify::Search {
+                            id,
+                            name: search_name.unwrap_or_else(|| game.name.clone()),
+                        });
+                    } else if !was_finding && f95::is_page_blocked_error(&e) {
+                        escalations.push(QueuedVerify::Thread { id });
+                    }
                     game.error = Some(e);
                     // A failed link search is reported on the game itself; only
                     // failed thread checks count towards the batch summary.
@@ -1130,6 +1454,10 @@ impl App {
                     }
                 }
             }
+        }
+
+        for request in escalations {
+            self.enqueue_verify(request);
         }
 
         if thread_finished == 0 && found_count == 0 {
@@ -1212,7 +1540,9 @@ impl App {
     /// call this: unanswered games stay candidates and are picked up again at
     /// next launch, exactly like choosing "Not now".)
     pub(crate) fn skip_remaining_onboarding(&mut self) {
-        let remaining = onboarding_candidates(&self.library.games);
+        // The current showing's queue: a "handle all unconfirmed" showing
+        // skips its previously-skipped games too (they stay skipped).
+        let remaining = self.onboarding.queue(&self.library.games);
         if remaining.is_empty() {
             return;
         }
@@ -1278,12 +1608,18 @@ impl eframe::App for App {
 
     /// Moves the verification browser into the rect the UI reserved for it
     /// this pass (see `webview::view_id`), hiding it whenever that rect was
-    /// not shown (no session, or the pane off screen). Rects arrive rounded
-    /// to physical pixels; scaled back to physical units for the child
-    /// window. Note the placement is *above* egui's surface, so anything
-    /// egui paints over the rect itself (a toast drifting over the pane)
-    /// is covered by the webview — the pane keeps its own controls outside
-    /// the rect, so nothing interactive is ever under it.
+    /// not shown (no session, or the pane off screen) — and while the
+    /// session is still in its hidden-first phase (`session.shown` false:
+    /// the browser may yet load the page on its own, with no window ever
+    /// shown). Bounds/visibility are only forwarded on change (see
+    /// `webview::BrowserView`), so this per-frame hook no longer
+    /// re-activates the child window and steals egui's keyboard focus.
+    /// Rects arrive rounded to physical pixels; scaled back to physical
+    /// units for the child window. Note the placement is *above* egui's
+    /// surface, so anything egui paints over the rect itself (a toast
+    /// drifting over the pane) is covered by the webview — the pane keeps
+    /// its own controls outside the rect, so nothing interactive is ever
+    /// under it.
     fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
         let Some(session) = &self.verify else {
             return;
@@ -1295,7 +1631,7 @@ impl eframe::App for App {
             .iter()
             .find(|view| view.id == webview::view_id())
         {
-            Some(view) => {
+            Some(view) if session.shown => {
                 let rect = view.visible;
                 session.view.set_bounds_physical(
                     (rect.min.x * scale).round() as i32,
@@ -1305,7 +1641,7 @@ impl eframe::App for App {
                 );
                 session.view.set_visible(true);
             }
-            None => session.view.set_visible(false),
+            _ => session.view.set_visible(false),
         }
     }
 }
@@ -1318,8 +1654,10 @@ mod tests {
         TOAST_DURATION,
         ToastState,
         App,
+        OnboardingState,
         demo_onboarding_games,
         onboarding_candidates,
+        onboarding_candidates_for,
         Duration,
         Instant,
         Game,
@@ -1337,6 +1675,45 @@ mod tests {
         ];
         assert_eq!(onboarding_candidates(&games), vec![1, 4]);
         assert!(onboarding_candidates(&[]).is_empty());
+    }
+
+    #[test]
+    fn handle_all_unconfirmed_queue_includes_previously_skipped_games() {
+        // The automatic showing never re-asks skipped games; a "handle all
+        // unconfirmed" showing (from Settings) does, for that showing only.
+        let games = vec![
+            game(1, false, false), // never asked -> ask
+            game(2, true, false),  // confirmed -> never ask
+            game(3, false, true),  // skipped -> only when handling all
+            game(4, false, false), // never asked -> ask
+            game(5, true, true),   // confirmed -> never ask
+        ];
+        assert_eq!(onboarding_candidates_for(&games, false), vec![1, 4]);
+        assert_eq!(onboarding_candidates_for(&games, true), vec![1, 3, 4]);
+
+        // Starting a showing resets its progress/form state, records
+        // whether skipped games are included, and bumps the run id the
+        // progress animation keys on.
+        let mut state = OnboardingState {
+            answered: 7,
+            current: Some(1),
+            ..Default::default()
+        };
+        state.start(true);
+        assert!(state.open);
+        assert!(state.include_skipped);
+        assert_eq!(state.answered, 0);
+        assert_eq!(state.current, None);
+        assert_eq!(state.queue(&games), vec![1, 3, 4]);
+        state.start(false);
+        assert!(!state.include_skipped);
+        assert_eq!(state.queue(&games), vec![1, 4]);
+        assert_eq!(state.run_id, 2);
+
+        // Demo mode overrides the library queue either way.
+        state.demo = demo_onboarding_games();
+        state.start(true);
+        assert_eq!(state.queue(&games), vec![1, 2, 3]);
     }
 
     #[test]
@@ -1420,6 +1797,8 @@ mod tests {
             webview2_available: false,
             embedded_views: None,
             verify: None,
+            verify_queue: Default::default(),
+            auto_verify_suppressed: false,
         };
 
         app.apply_verified_thread(
@@ -1458,10 +1837,10 @@ mod tests {
     }
 
     #[test]
-    fn verify_from_form_url_validates_before_opening_a_browser() {
-        // The onboarding entry point validates the typed address exactly
-        // like the form's Confirm does, and never opens a session (or marks
-        // the game busy) when the address is bad or no window is attached.
+    fn verify_from_url_validates_before_opening_a_browser() {
+        // The shared verify entry point validates the address first, and
+        // never opens a session (or marks the game busy) when the address
+        // is bad or no window is attached.
         use crate::worker::Worker;
 
         let ctx = crate::theme::test_context(crate::theme::Mode::Dark);
@@ -1496,6 +1875,8 @@ mod tests {
             webview2_available: true,
             embedded_views: None,
             verify: None,
+            verify_queue: Default::default(),
+            auto_verify_suppressed: false,
         };
 
         app.start_verify_url(1, "https://evil.example/threads/game.1/");
@@ -1528,6 +1909,174 @@ mod tests {
                 .is_some_and(|toast| toast.message.contains("unavailable")),
             "{:?}",
             app.toast.as_ref().map(|toast| &toast.message)
+        );
+
+        // The browser-search entry point validates the name the same way
+        // the HTTP search does, and likewise never opens a session (or
+        // marks the game finding) without a window to create one in.
+        app.start_search_verify(1, "  ");
+        assert!(app.verify.is_none());
+        assert!(!app.library.games[0].finding_link);
+        assert!(
+            app.library.games[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Give the game a name first")),
+            "{:?}",
+            app.library.games[0].error
+        );
+        app.start_search_verify(1, "Some Game");
+        assert!(app.verify.is_none());
+        assert!(!app.library.games[0].finding_link);
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.message.contains("unavailable")),
+            "{:?}",
+            app.toast.as_ref().map(|toast| &toast.message)
+        );
+
+        std::mem::forget(app);
+    }
+
+    #[test]
+    fn browser_search_results_are_handed_to_candidate_verification() {
+        // A results page read back from the browser (bot check passed
+        // in-app) becomes a worker candidate-verification request, with
+        // the game finding until its result lands; a still-blocked page
+        // instead fails with the blocked-search error the UI's solve
+        // action keys on.
+        use crate::worker::Worker;
+
+        let ctx = crate::theme::test_context(crate::theme::Mode::Dark);
+        let mut app = App {
+            library: crate::model::Library {
+                games: vec![game(1, false, false)],
+                ..Default::default()
+            },
+            worker: Worker::spawn(ctx),
+            pending: 0,
+            batch_failed: 0,
+            checked_since_summary: Vec::new(),
+            settings: Default::default(),
+            window: Default::default(),
+            system_dark: true,
+            mode: crate::theme::Mode::Dark,
+            accent: None,
+            system_checked: None,
+            folders_checked: None,
+            applied: None,
+            clear: [0.0; 4],
+            row_hover: None,
+            settings_open: false,
+            onboarding: Default::default(),
+            licenses: Default::default(),
+            selected_folder: None,
+            selected: None,
+            edit: Default::default(),
+            search: String::new(),
+            toast: None,
+            updates_collapsed: false,
+            webview2_available: true,
+            embedded_views: None,
+            verify: None,
+            verify_queue: Default::default(),
+            auto_verify_suppressed: false,
+        };
+
+        let results_html = r#"<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ff95zone.to%2Fthreads%2Fa-night-with-yoruichi.247448%2F&amp;rut=x">A Night With: Yoruichi [v1.0] [Naughty Narratives] - F95zone</a>"#;
+        app.apply_browser_search(1, "A Night With: Yoruichi", results_html);
+        assert_eq!(app.pending, 1, "verification request submitted");
+        assert!(app.library.games[0].finding_link);
+        assert!(!app.library.games[0].busy);
+
+        // Still blocked (the check was not actually passed): plain failure
+        // on the game, no longer finding, and the error is the
+        // blocked-search one the details/onboarding solve buttons key on.
+        app.library.games[0].finding_link = false;
+        app.pending = 0;
+        app.apply_browser_search(1, "A Night With: Yoruichi", "<div class=\"anomaly-modal\">x</div>");
+        assert_eq!(app.pending, 0);
+        assert!(!app.library.games[0].finding_link);
+        assert!(
+            app.library.games[0]
+                .error
+                .as_deref()
+                .is_some_and(crate::f95::is_search_blocked_error),
+            "{:?}",
+            app.library.games[0].error
+        );
+
+        std::mem::forget(app);
+    }
+
+    #[test]
+    fn queued_verifies_dedupe_drain_and_cancel_suppresses() {
+        // Blocked operations queue for automatic browser resumption,
+        // deduped, one session at a time; cancelling drops the queue and
+        // suppresses further automatic sessions.
+        use super::QueuedVerify;
+        use crate::worker::Worker;
+
+        let ctx = crate::theme::test_context(crate::theme::Mode::Dark);
+        let mut app = App {
+            library: crate::model::Library {
+                games: vec![game(1, true, false)],
+                ..Default::default()
+            },
+            worker: Worker::spawn(ctx),
+            pending: 0,
+            batch_failed: 0,
+            checked_since_summary: Vec::new(),
+            settings: Default::default(),
+            window: Default::default(),
+            system_dark: true,
+            mode: crate::theme::Mode::Dark,
+            accent: None,
+            system_checked: None,
+            folders_checked: None,
+            applied: None,
+            clear: [0.0; 4],
+            row_hover: None,
+            settings_open: false,
+            onboarding: Default::default(),
+            licenses: Default::default(),
+            selected_folder: None,
+            selected: None,
+            edit: Default::default(),
+            search: String::new(),
+            toast: None,
+            updates_collapsed: false,
+            webview2_available: true,
+            embedded_views: None,
+            verify: None,
+            verify_queue: Default::default(),
+            auto_verify_suppressed: false,
+        };
+
+        app.enqueue_verify(QueuedVerify::Thread { id: 1 });
+        app.enqueue_verify(QueuedVerify::Thread { id: 1 });
+        app.enqueue_verify(QueuedVerify::Search {
+            id: 1,
+            name: "game1".into(),
+        });
+        assert_eq!(app.verify_queue.len(), 2, "duplicate thread verify dropped");
+
+        // With no window to create a browser in, starting drains the queue
+        // (each item reported unavailable) instead of retrying forever.
+        app.start_next_queued_verify();
+        assert!(app.verify.is_none());
+        assert!(app.verify_queue.is_empty());
+
+        app.enqueue_verify(QueuedVerify::Thread { id: 1 });
+        assert_eq!(app.verify_queue.len(), 1);
+        app.cancel_verify();
+        assert!(app.verify_queue.is_empty());
+        assert!(app.auto_verify_suppressed);
+        app.enqueue_verify(QueuedVerify::Thread { id: 1 });
+        assert!(
+            app.verify_queue.is_empty(),
+            "suppressed: nothing queues until the user next initiates a check/search"
         );
 
         std::mem::forget(app);

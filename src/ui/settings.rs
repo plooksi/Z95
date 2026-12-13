@@ -122,15 +122,26 @@ impl App {
         });
     }
 
-    /// Settings row for reopening the version-confirmation onboarding prompt.
+    /// Settings row for (re)running the version-confirmation onboarding
+    /// over *all* unconfirmed games — including ones skipped on an earlier
+    /// showing, whose checks are paused. Starting it this way asks about
+    /// the skipped ones again for this showing only (see
+    /// `OnboardingState::start`); it does not un-skip them permanently.
     fn onboarding_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let waiting = onboarding_candidates(&self.library.games).len();
         let paused = self.library.games.iter().filter(|g| g.fetch_paused()).count();
-        let note = if waiting > 0 {
+        // Every unconfirmed game: the never-asked (`waiting`) plus the
+        // previously skipped (`paused`), which are disjoint.
+        let unconfirmed = waiting + paused;
+        let note = if unconfirmed == 0 {
+            "Every game's installed version is confirmed.".to_string()
+        } else if paused > 0 && waiting > 0 {
             format!(
-                "{} still {} a confirmed installed version.",
-                counted(waiting, "game", "games"),
-                if waiting == 1 { "needs" } else { "need" }
+                "{} still {} a confirmed installed version ({} {} skipped in onboarding).",
+                counted(unconfirmed, "game", "games"),
+                if unconfirmed == 1 { "needs" } else { "need" },
+                counted(paused, "game", "games"),
+                if paused == 1 { "was" } else { "were" }
             )
         } else if paused > 0 {
             format!(
@@ -139,7 +150,11 @@ impl App {
                 if paused == 1 { "has" } else { "have" }
             )
         } else {
-            "Every game's installed version is confirmed.".to_string()
+            format!(
+                "{} still {} a confirmed installed version.",
+                counted(waiting, "game", "games"),
+                if waiting == 1 { "needs" } else { "need" }
+            )
         };
 
         ui.horizontal_wrapped(|ui| {
@@ -148,10 +163,14 @@ impl App {
                 ui.label(RichText::new(note).small().color(p.text_secondary));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::button_text(ui, p, "Review", false, waiting > 0).clicked() {
-                    self.onboarding.open = true;
-                    self.onboarding.answered = 0;
-                    self.onboarding.current = None;
+                if widgets::button_text(ui, p, "Handle all unconfirmed games", false, unconfirmed > 0)
+                    .on_hover_text(
+                        "Run the onboarding prompt again over every game without a confirmed \
+                         installed version, including any skipped earlier.",
+                    )
+                    .clicked()
+                {
+                    self.onboarding.start(true);
                 }
             });
         });

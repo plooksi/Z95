@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::app::{onboarding_candidates, App};
+use crate::app::{App, VerifyKind};
 use crate::theme::Palette;
 use crate::{frame, icons, widgets};
 
@@ -48,15 +48,10 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
     // Full-screen onboarding takes the whole area under the title bar while
     // it is showing; the normal panes only appear once it is done. In demo
     // mode the candidates are the synthetic demo games, not the library's.
-    let has_onboarding_candidates = if app.onboarding.demo.is_empty() {
-        !onboarding_candidates(&app.library.games).is_empty()
-    } else {
-        !onboarding_candidates(&app.onboarding.demo).is_empty()
-    };
-    // A running browser verification covers onboarding too (it can be
-    // started from the onboarding form): the session keeps polling behind
-    // this branch, and the page simply resumes when it ends. The central
-    // panel below renders the verification pane instead.
+    let has_onboarding_candidates = !app.onboarding.queue(&app.library.games).is_empty();
+    // A running browser verification covers onboarding in the central
+    // panel below: the session keeps polling behind this branch, and the
+    // page simply resumes when it ends.
     if app.onboarding.open && has_onboarding_candidates && app.verify.is_none() {
         egui::CentralPanel::default()
             .frame(
@@ -70,8 +65,10 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
         frame::resize_handles(ui, app.window.maximized);
         return;
     }
-    if app.onboarding.open {
+    if app.onboarding.open && !has_onboarding_candidates {
         // The queue drained (last game answered on the previous frame).
+        // (Not merely because a verification is covering the page: that
+        // must leave `open` set so onboarding resumes afterwards.)
         app.onboarding.open = false;
     }
 
@@ -204,13 +201,38 @@ fn verify_page(app: &mut App, ui: &mut egui::Ui, p: &Palette) -> bool {
         // Gameless sessions (the demo, or a game forgotten mid-verification)
         // still get a sane heading.
         .unwrap_or_else(|| "thread".to_string());
+    // Thread sessions verify a thread page; search sessions solve
+    // DuckDuckGo's bot check and read its results. Heading and
+    // instructions say which is happening.
+    let is_search = app
+        .verify
+        .as_ref()
+        .is_some_and(|session| matches!(session.kind, VerifyKind::Search { .. }));
+    // Sessions start hidden (see `crate::webview`): while `shown` is false
+    // the browser may still load the page on its own, so the pane says so
+    // instead of presenting an empty area as if a browser were showing.
+    let shown = app.verify.as_ref().is_some_and(|session| session.shown);
+    let heading = match (is_search, shown) {
+        (true, true) => format!("Solve the search check for {game_name}"),
+        (true, false) => format!("Checking the search for {game_name}"),
+        (false, true) => format!("Pass the Cloudflare check for {game_name}"),
+        (false, false) => format!("Checking {game_name}"),
+    };
+    let instructions = if !shown {
+        "The browser is checking in the background. If a check needs you, it will appear \
+         here — the page is loaded for you, there is nowhere to navigate."
+    } else if is_search {
+        "If a DuckDuckGo check appears below, complete it — the search results then load \
+         normally and this app reads them automatically. Candidates are still verified \
+         against F95Zone and only ever suggested, never saved unchecked."
+    } else {
+        "If a Cloudflare check appears below, complete it — the thread then loads \
+         normally and this app reads it automatically. The page is only read, \
+         nothing is submitted or downloaded."
+    };
     let mut cancel = false;
     ui.horizontal(|ui| {
-        ui.label(
-            egui::RichText::new(format!("Verify {game_name} in browser"))
-                .size(18.0)
-                .strong(),
-        );
+        ui.label(egui::RichText::new(heading).size(18.0).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::button(ui, p, icons::dismiss(), "Cancel", false, true).clicked() {
                 cancel = true;
@@ -219,13 +241,9 @@ fn verify_page(app: &mut App, ui: &mut egui::Ui, p: &Palette) -> bool {
     });
     ui.add_space(4.0);
     ui.label(
-        egui::RichText::new(
-            "If a Cloudflare check appears below, complete it — the thread then loads \
-             normally and this app reads it automatically. The page is only read, \
-             nothing is submitted or downloaded.",
-        )
-        .small()
-        .color(p.text_secondary),
+        egui::RichText::new(instructions)
+            .small()
+            .color(p.text_secondary),
     );
     ui.add_space(8.0);
     // Above egui's surface: the native child window draws here and takes
@@ -362,6 +380,8 @@ mod tests {
             webview2_available: false,
             embedded_views: None,
             verify: None,
+            verify_queue: Default::default(),
+            auto_verify_suppressed: false,
         };
         if onboarding_demo {
             app.onboarding.demo = crate::app::demo_onboarding_games();
@@ -450,12 +470,6 @@ mod tests {
         assert!(text.contains("3 to go"), "progress drawn: {text:?}");
         assert!(text.contains("Demo Game One"), "first demo game drawn: {text:?}");
         assert!(text.contains("Confirm version"), "confirm action drawn: {text:?}");
-        // Demo Game One's form has a URL, so its contextual action is the
-        // verify button (disabled in demo mode, but drawn).
-        assert!(
-            text.contains("Verify in browser"),
-            "verify action drawn: {text:?}"
-        );
         assert!(
             !text.contains("Display name"),
             "normal details pane must not show behind onboarding: {text:?}"

@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, FontId, RichText};
 
-use crate::app::{onboarding_candidates, App};
+use crate::app::App;
 use crate::f95;
 use crate::theme::{Palette, FONT_SMALL};
 use crate::widgets::{fitted_label, Severity};
@@ -32,10 +32,6 @@ enum OnboardAction {
     RejectLink,
     /// Skip every remaining game for good.
     SkipAll,
-    /// Verify the form's thread URL in the embedded browser (see
-    /// `crate::webview`): reads the page past Cloudflare's challenge and
-    /// shows semantic rejections before anything is confirmed/stored.
-    Verify,
     /// Stop for now: remaining games are asked again at next launch.
     Defer,
 }
@@ -53,11 +49,10 @@ impl App {
         // synthetic demo games instead of the library, and its actions
         // below mutate only that list (never persisted, no link search).
         let demo = !self.onboarding.demo.is_empty();
-        let candidates = if demo {
-            onboarding_candidates(&self.onboarding.demo)
-        } else {
-            onboarding_candidates(&self.library.games)
-        };
+        // This showing's queue: the not-yet-asked games, plus — only in a
+        // "handle all unconfirmed" showing started from Settings — the
+        // previously skipped ones (see `OnboardingState::queue`).
+        let candidates = self.onboarding.queue(&self.library.games);
         let Some(id) = candidates.first().copied() else {
             self.onboarding.open = false;
             return;
@@ -104,7 +99,17 @@ impl App {
                     } else {
                         1.0
                     };
-                    ui.add(egui::ProgressBar::new(fraction).desired_width(PROGRESS_WIDTH));
+                    // Animate towards the fraction rather than jumping a
+                    // step per answered game (egui repaint-requests while
+                    // the animation runs). Keyed by run so a fresh showing
+                    // starts at zero instead of sweeping back from the
+                    // previous run's end.
+                    let animated = ui.ctx().animate_value_with_time(
+                        ui.make_persistent_id(("onboarding_progress", self.onboarding.run_id)),
+                        fraction,
+                        0.35,
+                    );
+                    ui.add(egui::ProgressBar::new(animated).desired_width(PROGRESS_WIDTH));
                     ui.label(
                         RichText::new(format!("{remaining} to go"))
                             .small()
@@ -164,40 +169,6 @@ impl App {
                                     .clicked()
                                 {
                                     action = Some(OnboardAction::FindLink);
-                                }
-                            } else {
-                                // With an address typed in, offer the browser
-                                // verification for it instead: on a tracker
-                                // miss this is the only way the page can be
-                                // read (and a mod/request link is rejected
-                                // here, before Confirm stores anything).
-                                ui.add_space(8.0);
-                                let can_verify = !demo
-                                    && self.webview2_available
-                                    && self.verify.is_none()
-                                    && !game.busy
-                                    && !game.finding_link;
-                                let hover = if demo {
-                                    "Unavailable in the onboarding demo."
-                                } else if !self.webview2_available {
-                                    "Needs the Microsoft Edge WebView2 Runtime (built into modern \
-                                     Windows 10/11), which is not installed on this PC."
-                                } else {
-                                    "Open this thread in an embedded browser, pass the Cloudflare \
-                                     check there, and the page is read automatically."
-                                };
-                                if widgets::button(
-                                    ui,
-                                    p,
-                                    icons::open(),
-                                    "Verify in browser",
-                                    false,
-                                    can_verify,
-                                )
-                                .on_hover_text(hover)
-                                .clicked()
-                                {
-                                    action = Some(OnboardAction::Verify);
                                 }
                             }
                             // A found link is only a suggestion until confirmed
@@ -310,10 +281,6 @@ impl App {
             Some(OnboardAction::FindLink) => {
                 self.find_thread_link(id, &game.name);
             }
-            Some(OnboardAction::Verify) => {
-                let url = self.onboarding.url.clone();
-                self.start_verify_url(id, &url);
-            }
             Some(OnboardAction::ConfirmLink) => {
                 if demo {
                     // No suggestions exist in demo mode (link search is
@@ -336,7 +303,7 @@ impl App {
             }
             Some(OnboardAction::SkipAll) => {
                 if demo {
-                    let remaining = onboarding_candidates(&self.onboarding.demo);
+                    let remaining = self.onboarding.queue(&self.library.games);
                     for game in &mut self.onboarding.demo {
                         if remaining.contains(&game.id) {
                             game.onboarding_skipped = true;

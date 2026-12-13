@@ -22,6 +22,15 @@ pub enum CheckKind {
     Threads { threads: Vec<(u64, String)> },
     /// Search for a game's F95Zone thread by name (the game has no URL yet).
     FindThread { id: u64, name: String },
+    /// Verify already-found search candidates for a game (read from the
+    /// embedded browser after the user passed DuckDuckGo's bot check —
+    /// see `crate::webview`): the same fetch-and-check `FindThread` ends
+    /// with, without redoing the search itself.
+    VerifyCandidates {
+        id: u64,
+        name: String,
+        candidates: Vec<ThreadCandidate>,
+    },
 }
 
 pub struct CheckRequest {
@@ -103,6 +112,22 @@ impl Worker {
                             Ok(c) => {
                                 f95::fetch_thread_link(c, &name).map(CheckOutcome::FoundThread)
                             }
+                            Err(e) => Err(e.clone()),
+                        };
+                        res_tx.send(CheckResponse { id, result }).is_ok()
+                    }
+                    CheckKind::VerifyCandidates {
+                        id,
+                        name,
+                        candidates,
+                    } => {
+                        // Verifying fetches F95Zone thread pages (and the
+                        // version checker), so it uses the thread client —
+                        // with its host-confined redirects — not the search
+                        // one.
+                        let result = match &thread_client {
+                            Ok(c) => f95::verify_thread_candidates(c, &name, &candidates)
+                                .map(CheckOutcome::FoundThread),
                             Err(e) => Err(e.clone()),
                         };
                         res_tx.send(CheckResponse { id, result }).is_ok()

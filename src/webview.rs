@@ -1,6 +1,9 @@
 //! The verification browser: an embedded WebView2 used to load a thread page
 //! a human can get past Cloudflare's challenge, so its rendered HTML can be
-//! read when the plain HTTP fetch cannot (see `crate::f95::fetch_thread`).
+//! read when the plain HTTP fetch cannot (see `crate::f95::fetch_thread`) —
+//! and, in a search session, to load DuckDuckGo's results page past its own
+//! bot check when the plain HTTP search is blocked the same way (see
+//! `crate::f95::fetch_thread_link`).
 //!
 //! This is a fallback for threads F95Zone's version tracker does not know —
 //! tracked threads never need it. It is deliberately inert when the WebView2
@@ -11,10 +14,19 @@
 //! carries over between runs and later verifications usually need no
 //! interaction at all.
 //!
-//! Containment: top-level navigations are restricted to HTTPS on
-//! f95zone.to, new windows and downloads are denied, devtools are off, and
-//! the only thing read back is the rendered page HTML (size-capped by the
-//! caller, then parsed and sanitised exactly like an HTTP response).
+//! Containment: top-level navigations are restricted to HTTPS on the one
+//! site the session is about — f95zone.to for a thread page, DuckDuckGo for
+//! a search page — new windows and downloads are denied, devtools are off,
+//! and the only thing read back is the rendered page HTML (size-capped by
+//! the caller, then parsed and sanitised exactly like an HTTP response).
+//!
+//! Sessions start *hidden*: a blocked HTTP request does not mean a human
+//! is needed — the browser's regular user-agent/profile usually loads the
+//! page (or passes an automatic JS challenge) entirely on its own. The
+//! caller polls a probe script (`ready` / `challenge` / `loading`) and
+//! only shows the window once a challenge has persisted, i.e. the user is
+//! actually stuck at a captcha; if the page becomes ready first, the
+//! window never appears at all.
 
 use std::sync::{Arc, Mutex};
 
@@ -26,9 +38,11 @@ use eframe::egui;
 /// the page is still loading, or the user has navigated elsewhere in the
 /// pane. The path check matters: without it, wandering to another thread
 /// would hand back that thread's page to be applied to this game.
-fn extract_script(expected_url: &str) -> String {
-    // Canonical thread paths end in '/'; ensuring the trailing slash also
-    // stops a prefix collision between thread ids (.1 vs .12).
+/// The expected thread page's path as a JSON string literal for embedding
+/// in probe/extract scripts. Canonical thread paths end in '/'; ensuring
+/// the trailing slash also stops a prefix collision between thread ids
+/// (.1 vs .12).
+fn thread_path_json(expected_url: &str) -> String {
     let path = reqwest::Url::parse(expected_url).map_or_else(
         |_| String::new(),
         |url| {
@@ -39,10 +53,52 @@ fn extract_script(expected_url: &str) -> String {
             path
         },
     );
-    let path_json = serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string());
+    serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn extract_script(expected_url: &str) -> String {
+    let path_json = thread_path_json(expected_url);
     format!(
         "(() => {{ const ready = location.pathname.startsWith({path_json}) && !!document.querySelector('h1.p-title-value') && !document.title.startsWith('Just a moment'); return ready ? document.documentElement.outerHTML : ''; }})()"
     )
+}
+
+/// Script classifying a thread page for the hidden-first flow (see the
+/// module docs): `ready` (the same conditions `extract_script` requires),
+/// `challenge` (Cloudflare's interstitial is showing), or `loading`
+/// (anything else — still navigating, blank, wandered off).
+fn thread_probe_script(expected_url: &str) -> String {
+    let path_json = thread_path_json(expected_url);
+    format!(
+        "(() => {{ if (location.pathname.startsWith({path_json}) && !!document.querySelector('h1.p-title-value') && !document.title.startsWith('Just a moment')) return 'ready'; \
+         const challenge = document.title.startsWith('Just a moment') || !!document.querySelector('iframe[src*=\"challenges.cloudflare.com\"], .cf-challenge, #challenge-form'); \
+         return challenge ? 'challenge' : 'loading'; }})()"
+    )
+}
+
+/// Script polled against a *search* page: the rendered HTML once
+/// DuckDuckGo's results are showing (result links — or the results
+/// container of a no-hit page — present, and neither its anomaly bot-check
+/// nor a Cloudflare challenge still up), or "" while the check is still
+/// being solved. Mirrors `search_was_blocked` in `crate::f95` (the
+/// `anomaly-modal` marker), which the caller also re-checks on whatever
+/// HTML this returns.
+fn search_extract_script() -> &'static str {
+    "(() => { const blocked = !!document.querySelector('[class*=\"anomaly\"]') || document.title.startsWith('Just a moment'); \
+     const ready = location.hostname.endsWith('duckduckgo.com') && !blocked && \
+     (!!document.querySelector('a.result__a') || !!document.querySelector('#links, .results')); \
+     return ready ? document.documentElement.outerHTML : ''; })()"
+}
+
+/// Script classifying a search page for the hidden-first flow (see the
+/// module docs): `ready` (the same conditions
+/// `search_extract_script` requires), `challenge` (DuckDuckGo's anomaly
+/// bot-check, or a Cloudflare interstitial, is showing), or `loading`.
+fn search_probe_script() -> &'static str {
+    "(() => { const blocked = !!document.querySelector('[class*=\"anomaly\"]') || document.title.startsWith('Just a moment'); \
+     const ready = location.hostname.endsWith('duckduckgo.com') && !blocked && \
+     (!!document.querySelector('a.result__a') || !!document.querySelector('#links, .results')); \
+     if (ready) return 'ready'; return blocked ? 'challenge' : 'loading'; })()"
 }
 
 /// The egui id of the verification pane's embedded view, shared between the
@@ -99,8 +155,9 @@ pub fn runtime_available() -> bool {
     }
 }
 
-/// One embedded verification browser, created for a single thread page and
-/// dropped when its session ends. On Windows this wraps a `wry` WebView2
+/// One embedded verification browser, created for a single page (a thread
+/// page, or a DuckDuckGo search page) and dropped when its session ends.
+/// On Windows this wraps a `wry` WebView2
 /// child window inside the app's own window; elsewhere it is an inert stub
 /// whose creation always fails (see `runtime_available`).
 pub struct BrowserView {
@@ -111,6 +168,17 @@ pub struct BrowserView {
     view: wry::WebView,
     #[cfg(windows)]
     _context: wry::WebContext,
+    /// Last bounds/visibility actually forwarded to wry. The app's
+    /// `output_hook` runs every frame, and wry's `set_visible(true)` is a
+    /// `ShowWindow(SW_SHOW)`, which *activates* the child window: repeating
+    /// it every frame keeps stealing activation from the root window, and
+    /// egui then surrenders keyboard focus (a text field's selection
+    /// highlight vanishes the moment it is clicked into). Forwarding only
+    /// transitions avoids that entirely.
+    #[cfg(windows)]
+    last_bounds: std::cell::Cell<Option<(i32, i32, u32, u32)>>,
+    #[cfg(windows)]
+    last_visible: std::cell::Cell<bool>,
     #[cfg(not(windows))]
     _stub: (),
 }
@@ -122,6 +190,22 @@ impl BrowserView {
     /// the runtime is missing/broken or the profile folder is unusable —
     /// callers surface that and move on; this is only ever a fallback.
     pub fn create(parent: &eframe::EmbeddedViews, url: &str) -> Result<Self, String> {
+        Self::create_inner(parent, url, false)
+    }
+
+    /// Creates the browser showing a DuckDuckGo *search* page (see
+    /// `create`): navigations are confined to DuckDuckGo's own HTTPS search
+    /// pages instead of F95Zone, so a human can pass its bot check and the
+    /// rendered results can be read back (see `request_search_html`).
+    pub fn create_search(parent: &eframe::EmbeddedViews, url: &str) -> Result<Self, String> {
+        Self::create_inner(parent, url, true)
+    }
+
+    fn create_inner(
+        parent: &eframe::EmbeddedViews,
+        url: &str,
+        search: bool,
+    ) -> Result<Self, String> {
         #[cfg(windows)]
         {
             let profile_dir = crate::settings::webview_profile_dir();
@@ -132,7 +216,13 @@ impl BrowserView {
                 .with_url(url)
                 .with_visible(false)
                 .with_devtools(false)
-                .with_navigation_handler(|url| crate::f95::is_f95_https_url(&url))
+                .with_navigation_handler(move |url| {
+                    if search {
+                        crate::f95::is_duckduckgo_https_url(&url)
+                    } else {
+                        crate::f95::is_f95_https_url(&url)
+                    }
+                })
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                 .with_download_started_handler(|_, _| false)
                 .build_as_child(parent)
@@ -140,11 +230,16 @@ impl BrowserView {
             Ok(Self {
                 view,
                 _context: context,
+                // Created with `with_visible(false)` and no bounds yet:
+                // the first forwarded call from `output_hook` always
+                // differs from these initials.
+                last_bounds: std::cell::Cell::new(None),
+                last_visible: std::cell::Cell::new(false),
             })
         }
         #[cfg(not(windows))]
         {
-            let _ = (parent, url);
+            let _ = (parent, url, search);
             Err("Browser verification is only available on Windows".into())
         }
     }
@@ -155,10 +250,14 @@ impl BrowserView {
     pub fn set_bounds_physical(&self, x: i32, y: i32, width: u32, height: u32) {
         #[cfg(windows)]
         {
-            let _ = self.view.set_bounds(wry::Rect {
-                position: wry::dpi::PhysicalPosition::new(x, y).into(),
-                size: wry::dpi::PhysicalSize::new(width, height).into(),
-            });
+            // Forward only changes (see `last_bounds`).
+            let bounds = (x, y, width, height);
+            if self.last_bounds.replace(Some(bounds)) != Some(bounds) {
+                let _ = self.view.set_bounds(wry::Rect {
+                    position: wry::dpi::PhysicalPosition::new(x, y).into(),
+                    size: wry::dpi::PhysicalSize::new(width, height).into(),
+                });
+            }
         }
         #[cfg(not(windows))]
         {
@@ -167,11 +266,15 @@ impl BrowserView {
     }
 
     /// Shows or hides the browser (hidden whenever its pane is not on
-    /// screen this frame).
+    /// screen, or the session has not yet reached a stuck challenge — see
+    /// the module docs). Only transitions are forwarded (see
+    /// `last_visible`).
     pub fn set_visible(&self, visible: bool) {
         #[cfg(windows)]
         {
-            let _ = self.view.set_visible(visible);
+            if self.last_visible.replace(visible) != visible {
+                let _ = self.view.set_visible(visible);
+            }
         }
         #[cfg(not(windows))]
         {
@@ -199,11 +302,82 @@ impl BrowserView {
             let _ = (slot, expected_url);
         }
     }
+
+    /// Asks a search page for its rendered HTML once DuckDuckGo's results
+    /// are showing (see `search_extract_script`) and leaves the
+    /// JSON-serialised result in `slot` when the engine answers: a quoted
+    /// string — the HTML once ready, "" while the bot check is still up.
+    /// Fire-and-forget; pollers just retry.
+    pub fn request_search_html(&self, slot: Arc<Mutex<Option<String>>>) {
+        #[cfg(windows)]
+        {
+            let _ = self
+                .view
+                .evaluate_script_with_callback(search_extract_script(), move |result| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(result);
+                    }
+                });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = slot;
+        }
+    }
+
+    /// Asks a thread page how far it has got (see `thread_probe_script`)
+    /// and leaves the JSON-serialised answer (`"ready"` / `"challenge"` /
+    /// `"loading"`) in `slot` when the engine answers. Fire-and-forget;
+    /// pollers just retry. This is what lets a session stay hidden until
+    /// a challenge is actually stuck (see the module docs).
+    pub fn request_thread_probe(&self, slot: Arc<Mutex<Option<String>>>, expected_url: &str) {
+        #[cfg(windows)]
+        {
+            let _ = self
+                .view
+                .evaluate_script_with_callback(&thread_probe_script(expected_url), move |result| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(result);
+                    }
+                });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (slot, expected_url);
+        }
+    }
+
+    /// Asks a search page how far it has got (see
+    /// `search_probe_script`) and leaves the JSON-serialised answer in
+    /// `slot` when the engine answers. Fire-and-forget; pollers just
+    /// retry.
+    pub fn request_search_probe(&self, slot: Arc<Mutex<Option<String>>>) {
+        #[cfg(windows)]
+        {
+            let _ = self
+                .view
+                .evaluate_script_with_callback(search_probe_script(), move |result| {
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(result);
+                    }
+                });
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = slot;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_script, pv_present};
+    use super::{
+        extract_script,
+        pv_present,
+        search_extract_script,
+        search_probe_script,
+        thread_probe_script,
+    };
 
     #[test]
     fn extract_script_is_bound_to_the_expected_thread_path() {
@@ -215,6 +389,42 @@ mod tests {
         // An unparseable expectation falls back to an empty path (the
         // selector/title checks still gate the answer).
         assert!(extract_script("not a url").contains("\"\""));
+    }
+
+    #[test]
+    fn search_extract_script_waits_for_results_past_the_bot_check() {
+        // The script only answers on DuckDuckGo's own pages, with the
+        // anomaly bot-check (and any Cloudflare challenge) gone and either
+        // result links or the results container present.
+        let script = search_extract_script();
+        assert!(script.contains("duckduckgo.com"), "{script}");
+        assert!(script.contains("anomaly"), "{script}");
+        assert!(script.contains("Just a moment"), "{script}");
+        assert!(script.contains("a.result__a"), "{script}");
+        assert!(script.contains("#links"), "{script}");
+    }
+
+    #[test]
+    fn probe_scripts_classify_ready_challenge_and_loading() {
+        // The thread probe is bound to the expected thread path and
+        // distinguishes Cloudflare's interstitial from a page still
+        // loading — the distinction the hidden-first flow keys on.
+        let thread = thread_probe_script("https://f95zone.to/threads/some-game.247448");
+        assert!(thread.contains("\"/threads/some-game.247448/\""), "{thread}");
+        assert!(thread.contains("h1.p-title-value"), "{thread}");
+        assert!(thread.contains("challenges.cloudflare.com"), "{thread}");
+        assert!(thread.contains("'challenge'"), "{thread}");
+        assert!(thread.contains("'loading'"), "{thread}");
+        assert!(thread.contains("'ready'"), "{thread}");
+
+        // The search probe mirrors `search_extract_script`'s readiness
+        // conditions and reports the anomaly bot-check as a challenge.
+        let search = search_probe_script();
+        assert!(search.contains("a.result__a"), "{search}");
+        assert!(search.contains("anomaly"), "{search}");
+        assert!(search.contains("'challenge'"), "{search}");
+        assert!(search.contains("'loading'"), "{search}");
+        assert!(search.contains("'ready'"), "{search}");
     }
 
     #[test]

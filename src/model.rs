@@ -46,6 +46,12 @@ pub struct Game {
     /// True while a thread-link search for this game is in flight.
     #[serde(skip)]
     pub finding_link: bool,
+    /// The name an in-flight thread-link search was submitted under
+    /// (the details pane's typed name may differ from the saved one), so a
+    /// search DuckDuckGo blocks can be resumed in the embedded browser
+    /// under exactly the same name. Runtime-only.
+    #[serde(skip)]
+    pub pending_search_name: Option<String>,
     /// A thread-link suggestion from the finder, waiting for the user to
     /// confirm it is really this game's thread before it is stored (matching
     /// is generous, so a suggestion can be wrong). Runtime-only.
@@ -324,6 +330,7 @@ impl Library {
                 onboarding_skipped: false,
                 busy: false,
                 finding_link: false,
+                pending_search_name: None,
                 pending_thread_url: None,
                 pending_thread_title: None,
                 error: None,
@@ -511,6 +518,7 @@ pub(crate) fn test_game(id: u64, confirmed: bool, skipped: bool) -> Game {
         onboarding_skipped: skipped,
         busy: false,
         finding_link: false,
+        pending_search_name: None,
         pending_thread_url: None,
         pending_thread_title: None,
         error: None,

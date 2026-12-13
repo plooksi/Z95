@@ -87,6 +87,56 @@ fn is_f95_https(url: &Url) -> bool {
         && matches!(url.port(), None | Some(443))
 }
 
+/// Whether an address string is an HTTPS address on DuckDuckGo's search
+/// pages. Used to confine the embedded browser's *search* sessions (see
+/// `crate::webview`) to the search site, exactly as thread sessions are
+/// confined to F95Zone.
+pub fn is_duckduckgo_https_url(input: &str) -> bool {
+    Url::parse(input).is_ok_and(|url| {
+        url.scheme() == "https"
+            && matches!(url.host_str(), Some(h) if h == "duckduckgo.com" || h == "html.duckduckgo.com")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && matches!(url.port(), None | Some(443))
+    })
+}
+
+/// Prefix of every "the search itself was blocked" error `fetch_thread_link`
+/// produces (DuckDuckGo serving an HTTP 403/429 or its bot-check page to the
+/// plain HTTP client). The app matches on it to automatically resume the
+/// search in the embedded browser, where the user passes the check and the
+/// results are read back without any further action (see
+/// `crate::app`'s result polling).
+pub(crate) const SEARCH_BLOCKED_PREFIX: &str = "DuckDuckGo blocked the search";
+
+/// Whether a find-link error means DuckDuckGo's bot protection stopped the
+/// search request itself, as opposed to a genuine no-match or a failed
+/// candidate verification.
+pub(crate) fn is_search_blocked_error(error: &str) -> bool {
+    error.starts_with(SEARCH_BLOCKED_PREFIX)
+}
+
+/// Whether a thread-check error means Cloudflare challenged the thread
+/// page scrape (HTTP 403, with or without `blocked_page_error`'s
+/// explanation), as opposed to a network failure or a semantic rejection.
+/// The app matches on it to automatically resume the check in the embedded
+/// browser, where the user passes the challenge and the page is read back.
+pub(crate) fn is_page_blocked_error(error: &str) -> bool {
+    error.starts_with("HTTP 403") || error.contains("Cloudflare challenged")
+}
+
+/// The DuckDuckGo search address for `name` (see `SEARCH_URL`), shared by
+/// the HTTP search (`fetch_thread_link`) and the embedded-browser search
+/// session that solves a blocked search (see `crate::webview`).
+pub(crate) fn search_url(name: &str) -> Result<Url, String> {
+    let mut search =
+        Url::parse(SEARCH_URL).map_err(|_| "could not build the search address".to_string())?;
+    search
+        .query_pairs_mut()
+        .append_pair("q", &format!("{SEARCH_SITE_QUERY} {name}"));
+    Ok(search)
+}
+
 /// Accepts a thread address typed by the user, with or without a scheme, and returns the
 /// canonical https form. Returns None for anything that is not a thread on F95Zone.
 pub fn normalize_thread_url(input: &str) -> Option<String> {
@@ -485,25 +535,48 @@ pub fn fetch_thread_link(client: &Client, game_name: &str) -> Result<ThreadCandi
         return Err("The game has no name to search for".into());
     }
 
-    let mut search =
-        Url::parse(SEARCH_URL).map_err(|_| "could not build the search address".to_string())?;
-    search
-        .query_pairs_mut()
-        .append_pair("q", &format!("{SEARCH_SITE_QUERY} {name}"));
+    let search = search_url(name)?;
 
     let response = client
         .get(search)
         .send()
         .map_err(|e| format!("search request failed: {e}"))?;
+    // DuckDuckGo's bot protection answers a non-browser client with HTTP
+    // 403/429 (a Cloudflare-style check) rather than results. Name it as a
+    // blocked search — the app resumes it in the embedded browser, where
+    // the user passes the check — instead of surfacing a bare status the
+    // user can only guess at.
+    let status = response.status();
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(format!(
+            "{SEARCH_BLOCKED_PREFIX} (HTTP {status}) — try again later, or enter the thread URL manually"
+        ));
+    }
     let html = read_html_response(response)?;
 
     let candidates = parse_search_results(&html);
     if candidates.is_empty() && search_was_blocked(&html) {
-        return Err(
-            "DuckDuckGo blocked the search (rate limit?) — try again later, or enter the thread URL manually"
-                .into(),
-        );
+        return Err(format!(
+            "{SEARCH_BLOCKED_PREFIX} (bot check) — try again later, or enter the thread URL manually"
+        ));
     }
+    verify_thread_candidates(client, name, &candidates)
+}
+
+/// Verifies search candidates for `game_name` best-first by fetching each
+/// one (see `fetch_thread_link`): the first candidate that yields a
+/// discoverable version wins. Shared by the HTTP search and by the
+/// embedded-browser search session (see `crate::webview`), whose candidates
+/// come from the rendered results page instead of a directly fetched one —
+/// the verification rules are the same either way, so they live in one
+/// place.
+pub fn verify_thread_candidates(
+    client: &Client,
+    game_name: &str,
+    candidates: &[ThreadCandidate],
+) -> Result<ThreadCandidate, String> {
+    let name = game_name.trim();
     // Verify ranked candidates best-first by fetching them: a mod,
     // translation-request or upcoming thread can hide its type in the
     // search title (and, with bracketed trailers stripped for matching,
@@ -516,7 +589,7 @@ pub fn fetch_thread_link(client: &Client, game_name: &str) -> Result<ThreadCandi
     // candidate verifies, surface it rather than claiming no thread
     // matches, which would send the user down the wrong path entirely.
     let mut request_error: Option<String> = None;
-    for candidate in ranked_thread_matches(name, &candidates) {
+    for candidate in ranked_thread_matches(name, candidates) {
         match fetch_thread(client, &candidate.url) {
             Ok(info) if info.version.is_some() => return Ok(candidate),
             Err(e) if is_request_error(&e) && request_error.is_none() => {
@@ -552,7 +625,7 @@ fn is_request_error(error: &str) -> bool {
 /// Whether a search response page is DuckDuckGo's bot-check ("anomaly")
 /// page rather than results: it returns HTTP 200 with no result links, so
 /// without this check it is indistinguishable from a genuine no-match.
-fn search_was_blocked(html: &str) -> bool {
+pub(crate) fn search_was_blocked(html: &str) -> bool {
     html.contains("anomaly-modal")
 }
 
@@ -981,8 +1054,12 @@ mod tests {
         build_client,
         fetch_thread,
         fetch_threads,
+        is_duckduckgo_https_url,
         is_f95_https_url,
+        is_page_blocked_error,
+        is_search_blocked_error,
         normalize_thread_url,
+        search_url,
         thread_info_from_html,
         thread_id_from_url,
         parse_sam_versions,
@@ -997,6 +1074,52 @@ mod tests {
         parse_thread_page,
         Url,
     };
+
+    #[test]
+    fn duckduckgo_search_hosts_and_blocked_errors_are_recognised() {
+        // The browser search session may only ever sit on DuckDuckGo's own
+        // HTTPS search pages (no credentials, no unusual ports).
+        assert!(is_duckduckgo_https_url("https://html.duckduckgo.com/html/?q=x"));
+        assert!(is_duckduckgo_https_url("https://duckduckgo.com/?q=x"));
+        assert!(!is_duckduckgo_https_url("http://html.duckduckgo.com/html/?q=x"));
+        assert!(!is_duckduckgo_https_url("https://evilduckduckgo.com/html/?q=x"));
+        assert!(!is_duckduckgo_https_url("https://html.duckduckgo.com.evil.example/html/"));
+        assert!(!is_duckduckgo_https_url("https://user@html.duckduckgo.com/html/"));
+        assert!(!is_duckduckgo_https_url("https://html.duckduckgo.com:8443/html/"));
+
+        // The shared search address is the site-restricted query both the
+        // HTTP search and the browser session use.
+        let url = search_url("Some Game").expect("search address builds");
+        assert_eq!(url.host_str(), Some("html.duckduckgo.com"));
+        assert_eq!(url.path(), "/html/");
+        let query = url.query().unwrap_or_default();
+        assert!(query.contains("site%3Af95zone.to%2Fthreads"), "{query}");
+        assert!(query.contains("Some+Game"), "{query}");
+
+        // Only the blocked-search errors (HTTP 403/429 and the bot-check
+        // page) carry the prefix the app resumes in the browser solve; a
+        // genuine no-match must not.
+        assert!(is_search_blocked_error(
+            "DuckDuckGo blocked the search (HTTP 403 Forbidden) — try again later..."
+        ));
+        assert!(is_search_blocked_error(
+            "DuckDuckGo blocked the search (bot check) — try again later..."
+        ));
+        // Cloudflare-challenged thread-page scrapes (bare or enriched) are
+        // the thread-side equivalent; other failures are not.
+        assert!(is_page_blocked_error("HTTP 403 Forbidden"));
+        assert!(is_page_blocked_error(
+            "HTTP 403 Forbidden — Cloudflare challenged the thread page..."
+        ));
+        assert!(!is_page_blocked_error("HTTP 500 Internal Server Error"));
+        assert!(!is_page_blocked_error("That thread is a mod, not a game thread"));
+        assert!(!is_search_blocked_error(
+            "No F95Zone thread confidently matches that name — enter the thread URL manually"
+        ));
+        assert!(!is_search_blocked_error(
+            "Search found thread candidates, but F95Zone rejected..."
+        ));
+    }
 
     /// The top-ranked match, for tests that only care about the winner.
     fn pick_thread_match(
