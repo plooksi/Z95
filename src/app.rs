@@ -93,6 +93,8 @@ pub(crate) enum DetailAction {
     ConfirmLink,
     RejectLink,
     ConfirmVersion,
+    ConfirmUpdatedVersion,
+    DismissUpdatedVersion,
     Open,
     Forget,
     Close,
@@ -343,6 +345,8 @@ pub(crate) fn demo_onboarding_games() -> Vec<Game> {
         last_checked: None,
         version_confirmed: false,
         onboarding_skipped: false,
+        folder_fingerprint: String::new(),
+        update_suspected: false,
         busy: false,
         finding_link: false,
         pending_search_name: None,
@@ -589,6 +593,21 @@ impl App {
                     counted(report.removed.len(), "game", "games")
                 ));
             }
+            if !report.updated.is_empty() {
+                let names = report.updated.join(", ");
+                parts.push(format!(
+                    "{} changed on disk: {names} — confirm the installed version in its details if it was updated",
+                    counted(report.updated.len(), "game", "games")
+                ));
+            }
+            if !report.skipped.is_empty() {
+                let names = report.skipped.join(", ");
+                parts.push(format!(
+                    "Skipped {} that {} look like games: {names}",
+                    counted(report.skipped.len(), "folder", "folders"),
+                    if report.skipped.len() == 1 { "doesn't" } else { "don't" }
+                ));
+            }
             self.notify(Severity::Info, parts.join(". "));
             self.persist();
         }
@@ -604,13 +623,19 @@ impl App {
         };
 
         let report = self.library.add_folder(path);
-        self.notify(
-            Severity::Success,
-            format!(
-                "Folder added. {} found.",
-                counted(report.added, "new game", "new games")
-            ),
+        let mut message = format!(
+            "Folder added. {} found.",
+            counted(report.added, "new game", "new games")
         );
+        if !report.skipped.is_empty() {
+            message.push_str(&format!(
+                " Skipped {} that {} look like games: {}",
+                counted(report.skipped.len(), "folder", "folders"),
+                if report.skipped.len() == 1 { "doesn't" } else { "don't" },
+                report.skipped.join(", ")
+            ));
+        }
+        self.notify(Severity::Success, message);
         self.persist();
     }
 
@@ -1287,6 +1312,51 @@ impl App {
         self.persist();
     }
 
+    /// Confirms a suspected external update (see `Game::observe_folder`):
+    /// flushes the details pane's other edits first, then — when the last
+    /// checked version is newer than the stored installed one — marks
+    /// that version installed; otherwise confirms whatever version the
+    /// pane shows. Either way `set_installed_version(.., true)` clears
+    /// the suspicion and re-baselines the folder fingerprint.
+    fn confirm_updated_version(&mut self, id: u64) {
+        if !self.save_edit(id) {
+            return;
+        }
+        let newer_latest = self.library.games.iter().find(|g| g.id == id).and_then(|game| {
+            game.latest_version
+                .clone()
+                .filter(|latest| crate::model::is_newer(latest, &game.installed_version))
+        });
+        match newer_latest {
+            Some(latest) => {
+                if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+                    game.set_installed_version(latest.clone(), true);
+                }
+                if self.selected == Some(id) {
+                    self.edit.version = latest.clone();
+                }
+                self.notify(
+                    Severity::Success,
+                    format!("Installed version updated to {}", display_version(&latest)),
+                );
+                self.persist();
+            }
+            None => self.confirm_version(id),
+        }
+    }
+
+    /// Dismisses a suspected external update without changing the
+    /// installed version: the current folder fingerprint becomes the new
+    /// baseline, so this change is not asked about again (a later one
+    /// will be).
+    fn dismiss_updated_version(&mut self, id: u64) {
+        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+            game.mark_folder_seen();
+        }
+        self.notify(Severity::Info, "Changes marked as seen — installed version unchanged");
+        self.persist();
+    }
+
     pub(crate) fn open_game_page(&mut self, id: u64) {
         let Some(url) = self
             .library
@@ -1341,6 +1411,10 @@ impl App {
                     self.confirm_version(id);
                 }
             }
+            // `confirm_updated_version` flushes the pane's edits itself
+            // (the prompt's primary action must not strand them either).
+            DetailAction::ConfirmUpdatedVersion => self.confirm_updated_version(id),
+            DetailAction::DismissUpdatedVersion => self.dismiss_updated_version(id),
             DetailAction::Check => {
                 self.check_game(id);
             }

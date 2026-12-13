@@ -39,6 +39,22 @@ pub struct Game {
     /// user manually adds and confirms a version (which clears this).
     #[serde(default)]
     pub onboarding_skipped: bool,
+    /// Fingerprint of the game folder's sentinel files (root executables
+    /// and `package.json`, plus `data`/`js`/`www` directory stamps; see
+    /// `folder_fingerprint`) as last observed. Empty in library files from
+    /// before this was tracked: the first scan establishes the baseline
+    /// silently. A change for a version-confirmed game sets
+    /// `update_suspected` — the files changed underneath a version the
+    /// user confirmed (a manual update, a patch applied outside the app),
+    /// so the installed version may be stale.
+    #[serde(default)]
+    pub folder_fingerprint: String,
+    /// True when the folder fingerprint changed since the installed
+    /// version was confirmed/acknowledged. The details pane asks the user
+    /// to confirm the (new) installed version; confirming or dismissing
+    /// refreshes the fingerprint baseline and clears this.
+    #[serde(default)]
+    pub update_suspected: bool,
 
     // Runtime-only state, never saved.
     #[serde(skip)]
@@ -77,16 +93,72 @@ impl Game {
         self.onboarding_skipped && !self.version_confirmed
     }
 
+    /// True when the installed version needs the user's attention before
+    /// it can be trusted: never confirmed, or confirmed but the game's
+    /// files have since changed (`update_suspected`). Summary counts and
+    /// row status key on this so the two never disagree.
+    pub fn needs_version_confirmation(&self) -> bool {
+        !self.version_confirmed || self.update_suspected
+    }
+
     /// Sets the installed version and whether it is confirmed, owning the
     /// rule the call sites used to repeat by hand: confirming a version
     /// ends any onboarding-skip pause (`confirmed` ⇒ `onboarding_skipped`
-    /// cleared). Setting an unconfirmed version (e.g. clearing it) leaves
-    /// a skip untouched.
+    /// cleared) and any suspected-update prompt (`confirmed` ⇒ the current
+    /// folder fingerprint becomes the new baseline). Setting an
+    /// unconfirmed version (e.g. clearing it) leaves a skip untouched.
     pub fn set_installed_version(&mut self, version: String, confirmed: bool) {
         self.installed_version = version;
         self.version_confirmed = confirmed;
         if confirmed {
             self.onboarding_skipped = false;
+            self.mark_folder_seen();
+        }
+    }
+
+    /// Records the folder's current fingerprint as seen and clears any
+    /// suspected-update prompt: used when a version is confirmed, and when
+    /// the user dismisses the prompt ("not an update" — don't ask again
+    /// until the files change *again*). A folder that can't be read keeps
+    /// its previous baseline.
+    pub fn mark_folder_seen(&mut self) {
+        let fingerprint = folder_fingerprint(&self.folder);
+        if !fingerprint.is_empty() {
+            self.folder_fingerprint = fingerprint;
+        }
+        self.update_suspected = false;
+    }
+
+    /// Compares the folder's current fingerprint with the stored baseline.
+    /// Returns true exactly once per change: when this observation newly
+    /// suspects an update (confirmed game, fingerprint differs), so scan
+    /// reporting can tell the user. An empty baseline (library file from
+    /// before fingerprinting) is established silently, as are changes for
+    /// unconfirmed games (their version is untrusted anyway — onboarding
+    /// or the details pane is already asking about it).
+    pub fn observe_folder(&mut self) -> bool {
+        let fingerprint = folder_fingerprint(&self.folder);
+        if fingerprint.is_empty() {
+            return false;
+        }
+        if !self.folder_fingerprint.starts_with(FINGERPRINT_PREFIX) {
+            // No baseline yet (pre-fingerprint library file), or one from
+            // an older sentinel set: establish the current one silently
+            // and drop any suspicion the old format raised — comparing
+            // across formats would suspect every game at once.
+            self.folder_fingerprint = fingerprint;
+            self.update_suspected = false;
+            return false;
+        }
+        if fingerprint == self.folder_fingerprint {
+            return false;
+        }
+        self.folder_fingerprint = fingerprint;
+        if self.version_confirmed && !self.update_suspected {
+            self.update_suspected = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -105,6 +177,11 @@ impl Game {
             // in the list (see ui::game_row); this must stay short enough
             // for the status block.
             "Checks paused".into()
+        } else if self.update_suspected {
+            // Files changed under a confirmed version: until the user
+            // confirms/dismisses in Details, the installed version (and
+            // any update comparison against it) is stale.
+            "Confirm installed version".into()
         } else if self.thread_url.is_empty() {
             "Needs thread URL".into()
         } else if self.latest_version.is_none() {
@@ -121,7 +198,8 @@ impl Game {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Library {
-    /// Folders the user asked us to watch. Each immediate subfolder is treated as a game.
+    /// Folders the user asked us to watch. Each immediate subfolder that
+    /// looks like a game (see `looks_like_game`) becomes a game entry.
     #[serde(default)]
     pub folders: Vec<PathBuf>,
     /// Game folders the user explicitly forgot, so they are not re-added on rescan.
@@ -133,6 +211,12 @@ pub struct Library {
     pub ignored_created: Vec<u64>,
     #[serde(default)]
     pub games: Vec<Game>,
+    /// Runtime-only: non-game folders already reported as skipped (see
+    /// `looks_like_game`), so scans every few seconds don't re-toast the
+    /// same folders. Cleared per-folder when it later gains a game marker
+    /// (and forgotten again when the folder disappears).
+    #[serde(skip)]
+    pub skipped_reported: Vec<PathBuf>,
 }
 
 /// What a scan changed. Used to tell the user what happened.
@@ -144,11 +228,22 @@ pub struct ScanReport {
     /// Display names of games removed because their folders no longer exist anywhere
     /// in the watched folders.
     pub removed: Vec<String>,
+    /// Display names of games whose files changed under a confirmed
+    /// installed version (see `Game::observe_folder`): newly suspected
+    /// updates, reported once per change.
+    pub updated: Vec<String>,
+    /// Display names of subfolders skipped because nothing in them looks
+    /// like a game (see `looks_like_game`), reported once per folder.
+    pub skipped: Vec<String>,
 }
 
 impl ScanReport {
     pub fn changed(&self) -> bool {
-        self.added > 0 || !self.renamed.is_empty() || !self.removed.is_empty()
+        self.added > 0
+            || !self.renamed.is_empty()
+            || !self.removed.is_empty()
+            || !self.updated.is_empty()
+            || !self.skipped.is_empty()
     }
 }
 
@@ -216,7 +311,10 @@ impl Library {
     /// - A game whose folder is still at the same path keeps its data.
     /// - A game whose folder has been renamed is matched by creation time and keeps its data.
     ///   Its entry is updated, not duplicated.
-    /// - Any other new subfolder becomes a new game.
+    /// - Any other new subfolder that looks like a game becomes a new game
+    ///   (see `looks_like_game`); one that doesn't is skipped and reported
+    ///   once, not silently dropped. Games already in the library are kept
+    ///   regardless — only admission of new folders is gated.
     /// - A game whose folder can't be found at all (neither at its old path nor under
     ///   a new name) is removed from the library. It is not added to the ignored list,
     ///   so if the folder comes back it is simply scanned as a new game again.
@@ -243,6 +341,10 @@ impl Library {
             }
         }
 
+        // Forget skip-reports for folders that are gone (if one comes back
+        // still gameless, reporting it once again is correct).
+        self.skipped_reported.retain(|path| path.is_dir());
+
         // 1. Games whose folder is still where it was.
         let mut claimed = vec![false; found.len()];
         let mut matched = vec![false; self.games.len()];
@@ -252,6 +354,12 @@ impl Library {
                 claimed[fi] = true;
                 if game.created.is_none() {
                     game.created = found[fi].1;
+                }
+                // Files changed in place (a manual update, an external
+                // patcher) leave the folder name — and every other scan
+                // signal — untouched: the fingerprint is how that shows up.
+                if game.observe_folder() {
+                    report.updated.push(game.name.clone());
                 }
             }
         }
@@ -291,6 +399,11 @@ impl Library {
             report.renamed.push((old_name, new_name));
             game.folder = new_path;
             matched[gi] = true;
+            // A folder replaced wholesale under a new name is both a
+            // rename and a file change; observe against the new path.
+            if game.observe_folder() {
+                report.updated.push(game.name.clone());
+            }
         }
 
         // 3. Games matched by neither their old path nor a rename no longer exist in
@@ -309,12 +422,27 @@ impl Library {
         });
         report.removed = removed_names;
 
-        // 4. Anything left over is a new game.
+        // 4. Anything left over that looks like a game is a new game.
+        //    Leftovers that don't are skipped (reported once, above) —
+        //    a watched folder can hold tools/docs alongside games, and
+        //    treating every subfolder as a game buries the library in
+        //    entries the user then has to forget one by one. This gate
+        //    only applies to admission: existing entries matched above
+        //    are kept whatever their contents now look like.
         for (fi, (path, created)) in found.iter().enumerate() {
             if claimed[fi] {
                 continue;
             }
+            if !looks_like_game(path) {
+                if !self.skipped_reported.contains(path) {
+                    self.skipped_reported.push(path.clone());
+                    report.skipped.push(folder_name(path));
+                }
+                continue;
+            }
+            self.skipped_reported.retain(|p| p != path);
             let (name, version) = parse_folder_name(&folder_name(path));
+            let fingerprint = folder_fingerprint(path);
             let id = self.next_id();
             self.games.push(Game {
                 id,
@@ -328,6 +456,8 @@ impl Library {
                 last_checked: None,
                 version_confirmed: false,
                 onboarding_skipped: false,
+                folder_fingerprint: fingerprint,
+                update_suspected: false,
                 busy: false,
                 finding_link: false,
                 pending_search_name: None,
@@ -341,6 +471,212 @@ impl Library {
         self.games.sort_by_key(|g| g.name.to_lowercase());
         report
     }
+}
+
+/// Whether a folder looks like it holds a game, as opposed to tools,
+/// docs or other neighbours in a watched folder. Heuristic by necessity —
+/// engines launch games every way there is — so it only gates *admission*
+/// of new folders (existing entries are always kept, and anything skipped
+/// is reported to the user once, never silently dropped):
+///
+/// - strong markers: a root executable, `package.json`/`project.godot`,
+///   Godot `.pck`, Wolf `.wolf`, Flash `.swf`, Java `.jar`, a macOS `.app`
+///   bundle, a Ren'Py `game/` folder of compiled `.rpyc` scripts;
+/// - entry pages/scripts: `index.html` (HTML5/NW.js/Tyrano exports) and
+///   conventional Python entries (`main.py`, `run.py`, …);
+/// - combinations for the weaker signals: any other root `.html`/`.py`
+///   plus a content directory (`data`, `js`, `game`, `assets`, …), or a
+///   Ren'Py `game/` folder of `.rpy` sources plus content.
+///
+/// A lone readme, a docs folder, an empty folder: none of these. A lone
+/// Python *utility* or a manual's `index.html` can still false-positive —
+/// the user forgets such an entry once and it stays forgotten.
+pub fn looks_like_game(folder: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    let mut strong = false;
+    let mut index_html = false;
+    let mut any_html = false;
+    let mut python_entry = false;
+    let mut any_python = false;
+    let mut renpy_compiled = false;
+    let mut renpy_source = false;
+    let mut content_dir = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        if path.is_dir() {
+            if ext.as_deref() == Some("app") {
+                strong = true;
+            }
+            if matches!(
+                name.as_str(),
+                "data" | "js" | "www" | "game" | "assets" | "audio" | "images" | "video" | "lib"
+            ) {
+                content_dir = true;
+            }
+            if name == "game" {
+                // Ren'Py: scripts live in game/ (.rpyc compiled, .rpy source).
+                if let Ok(scripts) = fs::read_dir(&path) {
+                    for script in scripts.flatten() {
+                        match script.path().extension().and_then(|e| e.to_str()) {
+                            Some(e) if e.eq_ignore_ascii_case("rpyc") => renpy_compiled = true,
+                            Some(e) if e.eq_ignore_ascii_case("rpy") => renpy_source = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if path.is_file() {
+            match ext.as_deref() {
+                Some("exe" | "pck" | "wolf" | "swf" | "jar") => strong = true,
+                Some("html" | "htm") => {
+                    any_html = true;
+                    if name == "index.html" || name == "index.htm" {
+                        index_html = true;
+                    }
+                }
+                Some("py") => {
+                    any_python = true;
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_ascii_lowercase);
+                    if matches!(
+                        stem.as_deref(),
+                        Some("main" | "game" | "run" | "start" | "launch" | "play")
+                    ) {
+                        python_entry = true;
+                    }
+                }
+                _ => {}
+            }
+            if name == "package.json" || name == "project.godot" {
+                strong = true;
+            }
+        }
+    }
+    strong
+        || index_html
+        || renpy_compiled
+        || python_entry
+        || (any_html && content_dir)
+        || (any_python && content_dir)
+        || (renpy_source && content_dir)
+}
+
+/// Prefix/version of the stored fingerprint format. Bump whenever the
+/// sentinel set changes: fingerprints without the current prefix are
+/// re-baselined silently by `Game::observe_folder` instead of mismatching
+/// every game at once. (`v2` = the broad HTML/Python/Ren'Py-aware set;
+/// unprefixed hex was `v1`, executables + `package.json` only.)
+const FINGERPRINT_PREFIX: &str = "v2:";
+
+/// A cheap fingerprint of a game folder's sentinel entries, for noticing
+/// updates applied *in place* (manual install over the old folder, an
+/// external patcher) — the folder name, creation time and every other scan
+/// signal stay identical in that case, while the installed version the
+/// user confirmed goes stale.
+///
+/// Sentinels are deliberately few and shallow (this runs on folder scans,
+/// it must stay cheap), and follow the same marker family as
+/// `looks_like_game` so non-exe games are covered too: launchable/entry
+/// files at the root (executables, `package.json`/`project.godot`, HTML
+/// entry pages, Python scripts, Godot `.pck`, Wolf `.wolf`, `.swf`,
+/// `.jar`), Ren'Py `game/*.rpy|*.rpyc` scripts, and modification stamps
+/// of content directories (`data`/`js`/`www`/`game`/`assets`, Unity
+/// `<Game>_Data`) — files added or removed there bump the stamp. Sizes
+/// are hashed alongside mtimes because
+/// archive extraction preserves the *archive's* timestamps — a patched-in
+/// file can be older than what it replaced, but rarely the same size.
+/// Returns "" for an unreadable folder, which callers treat as "no
+/// observation" rather than a baseline of nothing.
+pub fn folder_fingerprint(folder: &Path) -> String {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return String::new();
+    };
+    // (lowercased name, size, mtime in nanoseconds since the epoch)
+    let mut sentinels: Vec<(String, u64, u128)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        if metadata.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str());
+            let launchable = matches!(
+                ext.map(str::to_ascii_lowercase).as_deref(),
+                Some("exe" | "py" | "html" | "htm" | "swf" | "jar" | "pck" | "wolf")
+            );
+            if launchable || name == "package.json" || name == "project.godot" {
+                sentinels.push((name, metadata.len(), modified));
+            }
+        } else if metadata.is_dir() {
+            if matches!(name.as_str(), "data" | "js" | "www" | "game" | "assets")
+                || name.ends_with("_data")
+            {
+                sentinels.push((format!("{name}/"), 0, modified));
+            }
+            if name == "game" {
+                // Ren'Py scripts: a patch replacing them in place leaves
+                // the directory stamp alone, so hash the scripts too.
+                if let Ok(scripts) = fs::read_dir(&path) {
+                    for script in scripts.flatten() {
+                        let spath = script.path();
+                        let sext = spath.extension().and_then(|e| e.to_str());
+                        if !matches!(
+                            sext.map(str::to_ascii_lowercase).as_deref(),
+                            Some("rpy" | "rpyc")
+                        ) {
+                            continue;
+                        }
+                        if let Ok(smeta) = script.metadata() {
+                            let smodified = smeta
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                .map_or(0, |d| d.as_nanos());
+                            sentinels.push((
+                                format!(
+                                    "game/{}",
+                                    script.file_name().to_string_lossy().to_lowercase()
+                                ),
+                                smeta.len(),
+                                smodified,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sentinels.sort();
+    // FNV-1a (64-bit): no new dependency for a change-detection hash.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (name, size, modified) in &sentinels {
+        mix(name.as_bytes());
+        mix(&size.to_le_bytes());
+        mix(&modified.to_le_bytes());
+        mix(b"\n");
+    }
+    format!("{FINGERPRINT_PREFIX}{hash:016x}")
 }
 
 fn created_secs(path: &Path) -> Option<u64> {
@@ -516,6 +852,8 @@ pub(crate) fn test_game(id: u64, confirmed: bool, skipped: bool) -> Game {
         last_checked: None,
         version_confirmed: confirmed,
         onboarding_skipped: skipped,
+        folder_fingerprint: String::new(),
+        update_suspected: false,
         busy: false,
         finding_link: false,
         pending_search_name: None,
@@ -533,6 +871,8 @@ mod tests {
         parse_folder_name,
         is_newer,
         display_version,
+        folder_fingerprint,
+        looks_like_game,
         now_unix,
         test_game,
         fs,
@@ -628,6 +968,8 @@ mod tests {
             let root = std::env::temp_dir().join(unique).join("watched");
             let game = root.join("Some_Game-v0.5");
             fs::create_dir_all(&game).unwrap();
+            // A marker so the folder passes the looks-like-a-game gate.
+            fs::write(game.join("Game.exe"), "").unwrap();
             Self { root, game }
         }
 
@@ -653,7 +995,7 @@ mod tests {
         let mut library = temp.library();
         assert_eq!(library.games.len(), 1);
 
-        fs::remove_dir(&temp.game).unwrap();
+        fs::remove_dir_all(&temp.game).unwrap();
         let report = library.scan();
 
         assert!(library.games.is_empty());
@@ -700,5 +1042,163 @@ mod tests {
         game.version_confirmed = true;
         assert!(!game.fetch_paused());
         assert!(!game.status_text().contains("paused"));
+    }
+
+    #[test]
+    fn in_place_file_changes_suspect_an_update_for_confirmed_games() {
+        // The reported blind spot: a game patched/updated in place (folder
+        // name unchanged) — scans otherwise see nothing at all.
+        let temp = TempWatched::new("inplace");
+        let mut library = temp.library();
+        // Confirming a version baselines the folder fingerprint.
+        library.games[0].set_installed_version("v0.5".into(), true);
+        assert!(!library.games[0].folder_fingerprint.is_empty());
+
+        // A sentinel file appears (as an overlay patch would add/replace).
+        fs::write(temp.game.join("package.json"), "{}").unwrap();
+        let report = library.scan();
+        assert_eq!(report.updated, vec!["Some Game".to_string()]);
+        assert!(library.games[0].update_suspected);
+        assert!(library.games[0].needs_version_confirmation());
+        assert_eq!(library.games[0].status_text(), "Confirm installed version");
+
+        // Reported once per change, not on every scan while suspected.
+        let report = library.scan();
+        assert!(report.updated.is_empty());
+        assert!(library.games[0].update_suspected);
+
+        // Dismissing ("not an update") re-baselines: quiet until files
+        // change again, which then suspects again.
+        library.games[0].mark_folder_seen();
+        assert!(!library.games[0].update_suspected);
+        fs::write(temp.game.join("package.json"), "{\"version\":2}").unwrap();
+        let report = library.scan();
+        assert_eq!(report.updated, vec!["Some Game".to_string()]);
+        assert!(library.games[0].update_suspected);
+
+        // Confirming the new version clears the suspicion and re-baselines.
+        library.games[0].set_installed_version("v0.6".into(), true);
+        assert!(!library.games[0].update_suspected);
+        assert!(!library.games[0].needs_version_confirmation());
+        let report = library.scan();
+        assert!(report.updated.is_empty());
+        assert!(!library.games[0].update_suspected);
+    }
+
+    #[test]
+    fn folder_changes_do_not_suspect_unconfirmed_or_legacy_games() {
+        let temp = TempWatched::new("inplace-unconfirmed");
+        let mut library = temp.library();
+        // Unconfirmed: the version is already untrusted (onboarding asks),
+        // so file changes just refresh the baseline silently.
+        fs::write(temp.game.join("package.json"), "{}").unwrap();
+        let report = library.scan();
+        assert!(report.updated.is_empty());
+        assert!(!library.games[0].update_suspected);
+
+        // Legacy library file (no baseline recorded): the first scan after
+        // upgrading establishes it silently, even for a confirmed game.
+        library.games[0].version_confirmed = true;
+        library.games[0].folder_fingerprint.clear();
+        fs::write(temp.game.join("package.json"), "{\"version\":2}").unwrap();
+        let report = library.scan();
+        assert!(report.updated.is_empty());
+        assert!(!library.games[0].update_suspected);
+        assert!(!library.games[0].folder_fingerprint.is_empty());
+
+        // A baseline from the previous (unprefixed) fingerprint format —
+        // and a suspicion it raised en masse when the sentinel set grew —
+        // migrates the same way: silently re-baselined under the current
+        // format, suspicion dropped, no update reported.
+        library.games[0].folder_fingerprint = "0123456789abcdef".into();
+        library.games[0].update_suspected = true;
+        let report = library.scan();
+        assert!(report.updated.is_empty());
+        assert!(!library.games[0].update_suspected);
+        assert!(library.games[0].folder_fingerprint.starts_with("v2:"));
+    }
+
+    #[test]
+    fn looks_like_game_covers_engines_beyond_executables() {
+        let temp = TempWatched::new("markers");
+        let case = |name: &str| temp.root.join(name);
+        let file = |dir: &PathBuf, name: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), "").unwrap();
+        };
+
+        // Strong single markers, one per engine family.
+        file(&case("exe"), "Game.exe");
+        file(&case("nwjs"), "package.json");
+        file(&case("godot-proj"), "project.godot");
+        file(&case("godot-pck"), "game.pck");
+        file(&case("wolf"), "Data.wolf");
+        file(&case("flash"), "game.swf");
+        file(&case("java"), "game.jar");
+        fs::create_dir_all(case("macos").join("Game.app")).unwrap();
+        file(&case("renpy").join("game"), "script.rpyc");
+        for name in ["exe", "nwjs", "godot-proj", "godot-pck", "wolf", "flash", "java", "macos", "renpy"] {
+            assert!(looks_like_game(&case(name)), "{name} should look like a game");
+        }
+
+        // HTML/Python: entry names alone, weaker names with content dirs.
+        file(&case("html-index"), "index.html");
+        assert!(looks_like_game(&case("html-index")));
+        file(&case("html-named"), "MyGame.html");
+        assert!(!looks_like_game(&case("html-named")), "a lone non-index html could be docs");
+        fs::create_dir_all(case("html-named").join("data")).unwrap();
+        assert!(looks_like_game(&case("html-named")), "html plus content dir is a game");
+        file(&case("py-main"), "main.py");
+        assert!(looks_like_game(&case("py-main")));
+        file(&case("py-util"), "scraper.py");
+        assert!(!looks_like_game(&case("py-util")), "a lone utility script is not a game");
+        fs::create_dir_all(case("py-util").join("assets")).unwrap();
+        assert!(looks_like_game(&case("py-util")), "python plus assets is a game");
+
+        // Not games: empty, docs-only.
+        fs::create_dir_all(case("empty")).unwrap();
+        file(&case("docs"), "readme.txt");
+        file(&case("docs"), "manual.html");
+        assert!(!looks_like_game(&case("empty")));
+        assert!(!looks_like_game(&case("docs")));
+        assert!(!looks_like_game(&case("does-not-exist")));
+
+        // The fingerprint follows the same markers: rewriting an HTML
+        // entry page (no exe involved) changes it.
+        let before = folder_fingerprint(&case("html-index"));
+        assert!(!before.is_empty());
+        fs::write(case("html-index").join("index.html"), "<html>v2</html>").unwrap();
+        assert_ne!(folder_fingerprint(&case("html-index")), before);
+    }
+
+    #[test]
+    fn non_game_folders_are_skipped_once_and_existing_games_are_kept() {
+        let temp = TempWatched::new("skip-non-games");
+        // A docs folder beside the game folder in the same watched root.
+        let notes = temp.root.join("Notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("readme.txt"), "hi").unwrap();
+
+        let mut library = temp.library();
+        assert_eq!(library.games.len(), 1, "only the exe folder was admitted");
+        // library() already scanned once (reporting the skip then); the
+        // stored report set means a rescan stays quiet about it.
+        let report = library.scan();
+        assert!(report.skipped.is_empty(), "skip reported once, not every scan");
+        assert_eq!(library.games.len(), 1);
+
+        // Gaining a marker admits it on a later scan.
+        fs::write(notes.join("index.html"), "<html></html>").unwrap();
+        let report = library.scan();
+        assert_eq!(report.added, 1);
+        assert_eq!(library.games.len(), 2);
+
+        // Admission is gated, retention is not: stripping the original
+        // game's exe afterwards does not evict or re-skip its entry.
+        fs::remove_file(temp.game.join("Game.exe")).unwrap();
+        let report = library.scan();
+        assert!(report.skipped.is_empty());
+        assert_eq!(library.games.len(), 2);
+        assert!(library.games.iter().any(|g| g.folder == temp.game));
     }
 }

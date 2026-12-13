@@ -133,8 +133,28 @@ impl App {
         // Every unconfirmed game: the never-asked (`waiting`) plus the
         // previously skipped (`paused`), which are disjoint.
         let unconfirmed = waiting + paused;
-        let note = if unconfirmed == 0 {
-            "Every game's installed version is confirmed.".to_string()
+        // Confirmed games whose files changed underneath them also need
+        // their version re-confirmed — in Details, via the suspected-
+        // update prompt there, not via onboarding (whose queue is the
+        // unconfirmed games above). Counted separately so this row never
+        // claims every version is confirmed while prompts are pending.
+        let suspected = self.library.games.iter().filter(|g| g.update_suspected).count();
+        let suspected_note = if suspected == 1 {
+            "1 game changed on disk since its version was confirmed — confirm it in its details if it was updated."
+                .to_string()
+        } else if suspected > 1 {
+            format!(
+                "{suspected} games changed on disk since their versions were confirmed — confirm them in their details if they were updated."
+            )
+        } else {
+            String::new()
+        };
+        let mut note = if unconfirmed == 0 {
+            if suspected == 0 {
+                "Every game's installed version is confirmed.".to_string()
+            } else {
+                suspected_note.clone()
+            }
         } else if paused > 0 && waiting > 0 {
             format!(
                 "{} still {} a confirmed installed version ({} {} skipped in onboarding).",
@@ -156,6 +176,10 @@ impl App {
                 if waiting == 1 { "needs" } else { "need" }
             )
         };
+        if unconfirmed > 0 && suspected > 0 {
+            note.push(' ');
+            note.push_str(&suspected_note);
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {

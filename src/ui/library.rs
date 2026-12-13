@@ -78,7 +78,14 @@ impl App {
         };
         let total = self.library.games.len();
         let updates = self.library.games.iter().filter(|g| g.has_update()).count();
-        let unconfirmed = self.library.games.iter().filter(|g| !g.version_confirmed).count();
+        // Suspected external updates count too: their rows already say
+        // "Confirm installed version", so the summary must not claim 0.
+        let unconfirmed = self
+            .library
+            .games
+            .iter()
+            .filter(|g| g.needs_version_confirmation())
+            .count();
         let can_check_confirmed = self.pending == 0
             && self
                 .library
@@ -534,11 +541,16 @@ fn game_row(
                             ui.set_width(VERSION_COL_W);
                             ui.horizontal(|ui| {
                                 if index == 0 {
-                                    if game.version_confirmed {
+                                    if game.version_confirmed && !game.update_suspected {
                                         ui.add_space(24.0);
                                     } else {
+                                        let hover = if game.update_suspected {
+                                            "Files changed — confirm the installed version"
+                                        } else {
+                                            "Installed version not confirmed"
+                                        };
                                         ui.add(icons::image(icons::warning(), p.warning))
-                                            .on_hover_text("Installed version not confirmed");
+                                            .on_hover_text(hover);
                                     }
                                 }
                                 let value_w = if index == 0 {
@@ -796,7 +808,7 @@ fn updates_table(
                 // row, and the installed column always reserves its left
                 // 24px warning slot (sign there when unconfirmed, blank
                 // otherwise), so the sign is at a fixed x too.
-                let unconfirmed = !game.version_confirmed;
+                let warn_version = !game.version_confirmed || game.update_suspected;
                 let installed_left = installed_right - VERSION_COL_W;
                 let latest_left = latest_right - VERSION_COL_W;
                 let installed_shown = widgets::fit_text(
@@ -823,16 +835,21 @@ fn updates_table(
                     p.accent_text,
                 );
                 // After the painter's last use above (the scope needs &mut ui).
-                if unconfirmed {
+                if warn_version {
                     let icon_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.left() + installed_left + 8.0, rect.center().y),
                         egui::vec2(16.0, 16.0),
                     );
+                    let hover = if game.update_suspected {
+                        "Files changed — confirm the installed version"
+                    } else {
+                        "Installed version not confirmed"
+                    };
                     ui.scope_builder(egui::UiBuilder::new().max_rect(icon_rect), |ui| {
                         let (_, resp) =
                             ui.allocate_exact_size(icon_rect.size(), egui::Sense::hover());
                         icons::image(icons::warning(), p.warning).paint_at(ui, icon_rect);
-                        resp.on_hover_text("Installed version not confirmed");
+                        resp.on_hover_text(hover);
                     });
                 }
                 } else {
@@ -851,18 +868,23 @@ fn updates_table(
                         p.text,
                     );
                 }
-                let unconfirmed = !game.version_confirmed;
-                let text_x = if unconfirmed { pad + 24.0 } else { pad };
-                if unconfirmed {
+                let warn_version = !game.version_confirmed || game.update_suspected;
+                let text_x = if warn_version { pad + 24.0 } else { pad };
+                if warn_version {
                     let icon_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.left() + pad + 8.0, rect.top() + 39.0),
                         egui::vec2(16.0, 16.0),
                     );
+                    let hover = if game.update_suspected {
+                        "Files changed — confirm the installed version"
+                    } else {
+                        "Installed version not confirmed"
+                    };
                     ui.scope_builder(egui::UiBuilder::new().max_rect(icon_rect), |ui| {
                         let (_, resp) =
                             ui.allocate_exact_size(icon_rect.size(), egui::Sense::hover());
                         icons::image(icons::warning(), p.warning).paint_at(ui, icon_rect);
-                        resp.on_hover_text("Installed version not confirmed");
+                        resp.on_hover_text(hover);
                     });
                 }
                 let painter = ui.painter();
@@ -1065,6 +1087,8 @@ fn status_style(game: &Game, p: &Palette) -> (egui::ImageSource<'static>, Color3
         (icons::error_circle(), p.error)
     } else if game.fetch_paused() {
         (icons::info(), p.text_secondary)
+    } else if game.update_suspected {
+        (icons::warning(), p.warning)
     } else if game.thread_url.is_empty() || game.latest_version.is_none() {
         (icons::info(), p.text_secondary)
     } else if !game.version_confirmed {

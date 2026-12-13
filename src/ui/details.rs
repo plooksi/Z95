@@ -93,6 +93,56 @@ impl App {
 
                 labeled_input(ui, p, "Installed version", &mut self.edit.version);
 
+                // The game's files changed under its confirmed version
+                // (a manual update, an external patcher — the folder name
+                // never changed, so scans otherwise see nothing). Ask
+                // rather than silently trusting the stale version: mark
+                // the last checked version installed if that is what
+                // happened, or dismiss it as seen.
+                if game.update_suspected {
+                    let newer_latest = game.latest_version.as_ref().is_some_and(|latest| {
+                        crate::model::is_newer(latest, &game.installed_version)
+                    });
+                    let note = match &game.latest_version {
+                        Some(latest) if newer_latest => format!(
+                            "This game’s files changed since its version was confirmed. \
+                             Mark version {} as installed if you updated it — or type the \
+                             actual version above first.",
+                            display_version(latest)
+                        ),
+                        _ => "This game’s files changed since its version was confirmed. \
+                              If you updated it, correct the installed version above and confirm."
+                            .to_string(),
+                    };
+                    ui.horizontal_top(|ui| {
+                        ui.add(icons::image(icons::warning(), p.warning));
+                        ui.add(
+                            egui::Label::new(RichText::new(note).small().color(p.warning)).wrap(),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let (label, enabled) = match &game.latest_version {
+                            Some(latest) if newer_latest => {
+                                (format!("Mark {} installed", display_version(latest)), true)
+                            }
+                            _ => ("Confirm version".to_string(), !self.edit.version.trim().is_empty()),
+                        };
+                        if widgets::button(ui, p, icons::checkmark(), &label, false, enabled)
+                            .clicked()
+                        {
+                            action = Some(DetailAction::ConfirmUpdatedVersion);
+                        }
+                        if widgets::button(ui, p, icons::dismiss(), "Not an update", false, true)
+                            .on_hover_text("The installed version is still correct. Remember the files as seen, and only ask again if they change again.")
+                            .clicked()
+                        {
+                            action = Some(DetailAction::DismissUpdatedVersion);
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+
                 if !game.version_confirmed {
                     let note = if game.fetch_paused() {
                         "Skipped in onboarding — confirm the installed version above to resume checks."
