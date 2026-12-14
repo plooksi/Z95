@@ -209,6 +209,11 @@ pub struct Library {
     /// folder ignored too.
     #[serde(default)]
     pub ignored_created: Vec<u64>,
+    /// Subfolders the user confirmed *are* games despite not looking like
+    /// one (`looks_like_game` is a heuristic): admitted on scan regardless
+    /// of detection. The counterpart of `ignored` (see `force_game_folder`).
+    #[serde(default)]
+    pub forced: Vec<PathBuf>,
     #[serde(default)]
     pub games: Vec<Game>,
     /// Runtime-only: non-game folders already reported as skipped (see
@@ -304,6 +309,64 @@ impl Library {
             }
             self.ignored.push(game.folder);
         }
+    }
+
+    /// The subfolders of watched folders that look like neither games nor
+    /// anything the user has decided about yet: not already games, not
+    /// ignored, not forced, and failing `looks_like_game`. These are what
+    /// the library page offers for the user to confirm or dismiss; the
+    /// detection gate alone would leave them in limbo (invisible, but
+    /// never admitted). Sorted by folder name for a stable listing.
+    pub fn skipped_folders(&self) -> Vec<PathBuf> {
+        let mut skipped: Vec<PathBuf> = Vec::new();
+        for root in &self.folders {
+            let Ok(entries) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() || skipped.contains(&path) {
+                    continue;
+                }
+                let created = created_secs(&path);
+                let decided = self.games.iter().any(|g| g.folder == path)
+                    || self.ignored.contains(&path)
+                    || created.is_some_and(|c| self.ignored_created.contains(&c))
+                    || self.forced.contains(&path);
+                if !decided && !looks_like_game(&path) {
+                    skipped.push(path);
+                }
+            }
+        }
+        skipped.sort_by_key(|p| folder_name(p).to_lowercase());
+        skipped
+    }
+
+    /// The user confirmed this folder is a game despite detection: admit
+    /// it on the next scan regardless of markers. (No creation-time
+    /// record: admission happens in the same action that forces it, and
+    /// once admitted the normal rename matching takes over. Matching by
+    /// second-granularity creation time here would force-admit untouched
+    /// neighbours created in the same second.)
+    pub fn force_game_folder(&mut self, folder: &Path) {
+        if !self.forced.iter().any(|p| p.as_path() == folder) {
+            self.forced.push(folder.to_path_buf());
+        }
+        self.skipped_reported.retain(|p| p != folder);
+    }
+
+    /// The user confirmed this folder is not a game (or not one they want
+    /// tracked): ignore it permanently. Deliberately path-only, unlike
+    /// `forget_game`'s creation-time record: these folders are typically
+    /// created alongside their neighbours (one extraction, one second),
+    /// and a shared creation second here would exclude those neighbours
+    /// from scans too. A renamed dismissed folder may be offered once
+    /// more — the lesser evil.
+    pub fn ignore_folder(&mut self, folder: &Path) {
+        if !self.ignored.iter().any(|p| p.as_path() == folder) {
+            self.ignored.push(folder.to_path_buf());
+        }
+        self.skipped_reported.retain(|p| p != folder);
     }
 
     /// Brings the library in line with the disk.
@@ -428,12 +491,15 @@ impl Library {
         //    treating every subfolder as a game buries the library in
         //    entries the user then has to forget one by one. This gate
         //    only applies to admission: existing entries matched above
-        //    are kept whatever their contents now look like.
+        //    are kept whatever their contents now look like, and a folder
+        //    the user forced (confirmed as a game in the skipped-folders
+        //    panel) is admitted regardless of detection.
         for (fi, (path, created)) in found.iter().enumerate() {
             if claimed[fi] {
                 continue;
             }
-            if !looks_like_game(path) {
+            let forced = self.forced.contains(path);
+            if !forced && !looks_like_game(path) {
                 if !self.skipped_reported.contains(path) {
                     self.skipped_reported.push(path.clone());
                     report.skipped.push(folder_name(path));
@@ -1200,5 +1266,49 @@ mod tests {
         assert!(report.skipped.is_empty());
         assert_eq!(library.games.len(), 2);
         assert!(library.games.iter().any(|g| g.folder == temp.game));
+    }
+
+    #[test]
+    fn skipped_folders_can_be_forced_or_ignored_by_the_user() {
+        // Detection is confirmable: a folder the user says *is* a game is
+        // admitted despite failing detection; one they dismiss is never
+        // offered again. Neither decision is a scan-time accident.
+        let temp = TempWatched::new("confirm-detection");
+        let odd_game = temp.root.join("Odd_Layout_Game");
+        fs::create_dir_all(&odd_game).unwrap();
+        fs::write(odd_game.join("notes.txt"), "no markers here").unwrap();
+        let junk = temp.root.join("Junk");
+        fs::create_dir_all(&junk).unwrap();
+        fs::write(junk.join("readme.txt"), "also none").unwrap();
+
+        let mut library = temp.library();
+        assert_eq!(library.games.len(), 1, "only the exe folder admitted outright");
+        let mut skipped = library.skipped_folders();
+        assert_eq!(skipped.len(), 2, "both unlikely folders listed: {skipped:?}");
+
+        // Force the odd one: admitted on the next scan, listing shrinks.
+        library.force_game_folder(&odd_game);
+        assert!(!library.skipped_folders().contains(&odd_game));
+        let report = library.scan();
+        assert_eq!(report.added, 1);
+        assert!(library.games.iter().any(|g| g.folder == odd_game));
+        skipped = library.skipped_folders();
+        assert_eq!(skipped, vec![junk.clone()]);
+
+        // Dismiss the junk folder: ignored permanently, never re-offered,
+        // and scans stay quiet about it.
+        library.ignore_folder(&junk);
+        assert!(library.skipped_folders().is_empty());
+        let report = library.scan();
+        assert!(report.skipped.is_empty());
+        assert_eq!(library.games.len(), 2);
+
+        // Once admitted, the forced game renames like any other (the
+        // normal creation-time rename matching takes over).
+        let renamed = odd_game.with_file_name("Odd_Layout_Game_Renamed");
+        fs::rename(&odd_game, &renamed).unwrap();
+        let report = library.scan();
+        assert!(report.renamed.len() == 1 && report.added == 0, "{report:?}");
+        assert!(library.games.iter().any(|g| g.folder == renamed));
     }
 }

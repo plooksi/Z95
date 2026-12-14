@@ -232,7 +232,20 @@ fn verify_page(app: &mut App, ui: &mut egui::Ui, p: &Palette) -> bool {
     };
     let mut cancel = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(heading).size(18.0).strong());
+        // Fit the heading into the width left by Cancel: game names can
+        // exceed the pane (the screenshot that motivated this), and an
+        // untruncated label shoved the button off-screen — leaving no way
+        // out of a stuck session. `fitted_label` ellipsizes and offers
+        // the full heading on hover.
+        let heading_width = (ui.available_width() - 104.0).max(40.0);
+        widgets::fitted_label(
+            ui,
+            &heading,
+            egui::FontId::proportional(18.0),
+            p.text,
+            heading_width,
+            true,
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if widgets::button(ui, p, icons::dismiss(), "Cancel", false, true).clicked() {
                 cancel = true;
@@ -240,10 +253,13 @@ fn verify_page(app: &mut App, ui: &mut egui::Ui, p: &Palette) -> bool {
         });
     });
     ui.add_space(4.0);
-    ui.label(
-        egui::RichText::new(instructions)
-            .small()
-            .color(p.text_secondary),
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(instructions)
+                .small()
+                .color(p.text_secondary),
+        )
+        .wrap(),
     );
     ui.add_space(8.0);
     // Above egui's surface: the native child window draws here and takes
@@ -354,6 +370,7 @@ mod tests {
                 games: vec![test_game(1, true, false)],
                 ..Default::default()
             },
+            skipped_folders: Vec::new(),
             worker: Worker::spawn(ctx.clone()),
             pending,
             batch_failed: 0,

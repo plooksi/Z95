@@ -9,7 +9,7 @@
 //! frame to `ui::shell`.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,10 +33,13 @@ const SYSTEM_POLL: Duration = Duration::from_secs(2);
 const TOAST_DURATION: Duration = Duration::from_secs(5);
 
 /// How often the verification browser (see `webview`) is asked whether its
-/// page has got past the Cloudflare challenge yet, and how long a
-/// verification session may wait for the user before giving up.
+/// page has got past the Cloudflare challenge yet. Sessions deliberately
+/// have no overall deadline: they end when the page is read, when it is
+/// hard-blocked, or when the user cancels — a human solving a check may
+/// legitimately take longer than any arbitrary cap, and the window (with
+/// its Cancel button) always surfaces within `HIDDEN_SHOW_MAX`, so
+/// nothing can trap the user invisibly.
 const VERIFY_POLL: Duration = Duration::from_millis(500);
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// How long a challenge (Cloudflare interstitial / DuckDuckGo bot-check)
 /// must be showing *continuously* in a hidden browser session before the
@@ -47,6 +50,23 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 /// session completes without the window ever appearing. Only a challenge
 /// that persists this long is actually stuck (see `webview`'s probes).
 const CHALLENGE_SHOW_DELAY: Duration = Duration::from_secs(6);
+
+/// Absolute cap on the hidden phase: if a session has neither become
+/// ready nor shown for a stuck challenge within this long, show the
+/// window anyway. The probe script may never answer (or never classify)
+/// while the page is invisible — hidden-page JS can be throttled — and
+/// without this cap such a session would sit hidden indefinitely, with
+/// the user staring at a blank pane.
+const HIDDEN_SHOW_MAX: Duration = Duration::from_secs(12);
+
+/// Whether a hidden session should surface its window at `now`: either a
+/// challenge has persisted continuously for `CHALLENGE_SHOW_DELAY`, or
+/// the hidden phase has lasted `HIDDEN_SHOW_MAX` regardless of probe
+/// answers (the safety valve described there).
+fn session_should_show(started: Instant, challenge_since: Option<Instant>, now: Instant) -> bool {
+    challenge_since.is_some_and(|since| now.duration_since(since) >= CHALLENGE_SHOW_DELAY)
+        || now.duration_since(started) >= HIDDEN_SHOW_MAX
+}
 
 /// Setting this environment variable (to anything) opens a demo
 /// verification session on a sample thread at startup, so the verification
@@ -128,18 +148,19 @@ pub(crate) enum QueuedVerify {
 }
 
 /// One in-flight browser verification (see `crate::webview`): the embedded
-/// browser showing one page, the slot its page-HTML answers land in, and
-/// the poll/timeout bookkeeping. At most one at a time — the user solves
+/// browser showing one page, the slots its page-HTML/probe answers land
+/// in, and the poll bookkeeping. At most one at a time — the user solves
 /// challenges one page at a time, and one solve usually clearances the
-/// shared profile for the next.
+/// shared profile for the next. No deadline: it ends on ready, hard
+/// block, or cancel (see `VERIFY_POLL`).
 pub(crate) struct VerifySession {
     pub(crate) game_id: u64,
     pub(crate) url: String,
     pub(crate) kind: VerifyKind,
     pub(crate) view: BrowserView,
     extracted: Arc<Mutex<Option<String>>>,
-    /// Slot for probe answers (`ready` / `challenge` / `loading`, see
-    /// `crate::webview`), driving the hidden-first flow below.
+    /// Slot for probe answers (`ready` / `blocked` / `challenge` /
+    /// `loading`, see `crate::webview`), driving the hidden-first flow.
     probe: Arc<Mutex<Option<String>>>,
     /// Whether the native window has been shown to the user. Sessions
     /// start hidden and are only shown once a challenge has persisted
@@ -150,8 +171,10 @@ pub(crate) struct VerifySession {
     /// When the current continuous challenge observation started (reset
     /// whenever the probe stops reporting `challenge`).
     challenge_since: Option<Instant>,
+    /// When the session began (the hidden-phase cap keys off this; see
+    /// `HIDDEN_SHOW_MAX`).
+    started: Instant,
     last_poll: Instant,
-    deadline: Instant,
 }
 
 /// Buffers for the details pane's editable fields, copied from the selected
@@ -226,6 +249,10 @@ pub(crate) struct LicensesState {
 /// renders from (and asks logic in this module to act on) this state.
 pub(crate) struct App {
     pub(crate) library: Library,
+    /// Subfolders currently failing game detection and awaiting the
+    /// user's confirm/skip decision (see `Library::skipped_folders`),
+    /// refreshed by every folder scan for the library page's panel.
+    pub(crate) skipped_folders: Vec<PathBuf>,
     pub(crate) worker: Worker,
     /// Checks sent to the worker that have not come back yet.
     pub(crate) pending: usize,
@@ -398,6 +425,7 @@ impl App {
 
         let mut app = Self {
             library: Library::load(),
+            skipped_folders: Vec::new(),
             worker: Worker::spawn(cc.egui_ctx.clone()),
             pending: 0,
             batch_failed: 0,
@@ -566,6 +594,10 @@ impl App {
     /// folder updates its existing entry rather than adding a new one.
     fn sync_folders(&mut self) -> ScanReport {
         let report = self.library.scan();
+        // The library page's skipped-folders panel keys off this: refresh
+        // on every scan, including unchanged ones (a folder can stop
+        // being skipped by disappearing, which no report field covers).
+        self.skipped_folders = self.library.skipped_folders();
 
         // A game that was just removed (its folder no longer exists) can't stay selected.
         if let Some(id) = self.selected {
@@ -614,6 +646,38 @@ impl App {
         report
     }
 
+    /// The user confirmed a skipped folder really is a game: force-admit
+    /// it (persisted, so detection needn't agree ever again) and scan it in.
+    pub(crate) fn add_skipped_as_game(&mut self, path: &Path) {
+        self.library.force_game_folder(path);
+        let report = self.library.scan();
+        self.skipped_folders = self.library.skipped_folders();
+        self.persist();
+        let name = path
+            .file_name()
+            .map(|n| crate::model::sanitize(&n.to_string_lossy()))
+            .unwrap_or_else(|| path.display().to_string());
+        if report.added > 0 {
+            self.notify(Severity::Success, format!("Added \"{name}\" as a game"));
+        } else {
+            self.notify(Severity::Warning, format!("\"{name}\" couldn't be found to add"));
+        }
+    }
+
+    /// The user confirmed a skipped folder is not a game they want
+    /// tracked: ignore it permanently (same mechanism as forgetting a
+    /// game folder) so it stops being offered.
+    pub(crate) fn dismiss_skipped_folder(&mut self, path: &Path) {
+        self.library.ignore_folder(path);
+        self.skipped_folders.retain(|p| p != path);
+        self.persist();
+        let name = path
+            .file_name()
+            .map(|n| crate::model::sanitize(&n.to_string_lossy()))
+            .unwrap_or_else(|| path.display().to_string());
+        self.notify(Severity::Info, format!("\"{name}\" will be skipped from now on"));
+    }
+
     pub(crate) fn add_folder(&mut self) {
         let Some(path) = rfd::FileDialog::new()
             .set_title("Choose a folder that contains your game folders")
@@ -623,6 +687,7 @@ impl App {
         };
 
         let report = self.library.add_folder(path);
+        self.skipped_folders = self.library.skipped_folders();
         let mut message = format!(
             "Folder added. {} found.",
             counted(report.added, "new game", "new games")
@@ -865,8 +930,8 @@ impl App {
                     probe: Arc::new(Mutex::new(None)),
                     shown: false,
                     challenge_since: None,
+                    started: now,
                     last_poll: now,
-                    deadline: now + VERIFY_TIMEOUT,
                 });
             }
             Err(e) => self.notify(Severity::Error, e),
@@ -998,8 +1063,10 @@ impl App {
 
     /// Drives an in-flight verification: pulls any page HTML the browser
     /// has handed back, asks again on the poll cadence while the challenge
-    /// is still up, and times the session out. Called every frame from
-    /// `logic`; keeps the UI waking at the poll cadence while active.
+    /// is still up, and ends the session on ready or hard block (there is
+    /// deliberately no overall timeout — see `VERIFY_POLL`). Called every
+    /// frame from `logic`; keeps the UI waking at the poll cadence while
+    /// active.
     fn poll_verify(&mut self, ctx: &egui::Context) {
         // Resume the next blocked operation in the browser, if any is
         // queued and no session is active.
@@ -1015,16 +1082,55 @@ impl App {
             .and_then(|session| session.probe.lock().ok())
             .and_then(|mut slot| slot.take())
             .and_then(|raw| serde_json::from_str::<String>(&raw).ok());
+        let mut hard_blocked = false;
         if let (Some(answer), Some(session)) = (probe_answer, self.verify.as_mut()) {
             let now = Instant::now();
-            if answer == "challenge" {
-                let since = *session.challenge_since.get_or_insert(now);
-                if now.duration_since(since) >= CHALLENGE_SHOW_DELAY {
-                    session.shown = true;
-                }
+            if answer == "blocked" {
+                hard_blocked = true;
+            } else if answer == "challenge" {
+                session.challenge_since.get_or_insert(now);
             } else {
                 session.challenge_since = None;
             }
+            if !session.shown
+                && session_should_show(session.started, session.challenge_since, now)
+            {
+                session.shown = true;
+            }
+        } else if let Some(session) = &mut self.verify {
+            // No probe answer this frame (script throttled while hidden,
+            // page still loading): the hidden-phase cap still applies, so
+            // a session can never sit invisible indefinitely.
+            if !session.shown
+                && session_should_show(session.started, session.challenge_since, Instant::now())
+            {
+                session.shown = true;
+            }
+        }
+        if hard_blocked {
+            // A hard block page offers no check to solve: leaving the
+            // session hanging (per queued game!) would just sit on a
+            // dead end.
+            // Fail this session at once, drop the queue and suppress
+            // further automatic sessions until the user next initiates a
+            // check/search — the same block would greet every one.
+            let Some(session) = self.verify.take() else {
+                return;
+            };
+            let message = match &session.kind {
+                VerifyKind::Thread => {
+                    "Cloudflare blocked the embedded browser (it offered no solvable \
+                     check) — try again later, or open the thread in your regular browser."
+                }
+                VerifyKind::Search { .. } => {
+                    "DuckDuckGo blocked the embedded browser (it offered no solvable \
+                     check) — try again later, or enter the thread URL manually."
+                }
+            };
+            self.verify_queue.clear();
+            self.auto_verify_suppressed = true;
+            self.fail_verify(session.game_id, message.into());
+            return;
         }
         // A landed answer: the JSON-quoted page HTML ("" while the
         // challenge is still showing), size-capped like an HTTP body.
@@ -1056,26 +1162,6 @@ impl App {
                     }
                 }
             }
-            return;
-        }
-
-        if self
-            .verify
-            .as_ref()
-            .is_some_and(|session| Instant::now() >= session.deadline)
-        {
-            let session = self.verify.take().expect("verify checked above");
-            let message = match &session.kind {
-                VerifyKind::Thread => {
-                    "Browser verification timed out — the thread page never loaded. \
-                     Try again, or open the thread in your browser."
-                }
-                VerifyKind::Search { .. } => {
-                    "Browser search timed out — the DuckDuckGo results never loaded. \
-                     Try again, or enter the thread URL manually."
-                }
-            };
-            self.fail_verify(session.game_id, message.into());
             return;
         }
 
@@ -1705,7 +1791,11 @@ impl eframe::App for App {
             .iter()
             .find(|view| view.id == webview::view_id())
         {
-            Some(view) if session.shown => {
+            Some(view) => {
+                // Bounds are applied even while hidden: a never-sized
+                // webview (wry's CW_USEDEFAULT creation size) can stall
+                // or mis-render its page load. Visibility is the only
+                // part gated on `shown`.
                 let rect = view.visible;
                 session.view.set_bounds_physical(
                     (rect.min.x * scale).round() as i32,
@@ -1713,9 +1803,9 @@ impl eframe::App for App {
                     (rect.width() * scale).round().max(0.0) as u32,
                     (rect.height() * scale).round().max(0.0) as u32,
                 );
-                session.view.set_visible(true);
+                session.view.set_visible(session.shown);
             }
-            _ => session.view.set_visible(false),
+            None => session.view.set_visible(false),
         }
     }
 }
@@ -1732,6 +1822,7 @@ mod tests {
         demo_onboarding_games,
         onboarding_candidates,
         onboarding_candidates_for,
+        session_should_show,
         Duration,
         Instant,
         Game,
@@ -1821,6 +1912,36 @@ mod tests {
     }
 
     #[test]
+    fn hidden_session_shows_on_stuck_challenge_or_hidden_cap() {
+        // The stuck-screen regression: a session whose probe never
+        // reports a continuous challenge (throttled/absent while hidden)
+        // must still surface within the hidden cap, not sit invisible
+        // indefinitely (sessions have no overall timeout).
+        let started = Instant::now();
+        let challenge_since = Some(started);
+
+        assert!(!session_should_show(started, challenge_since, started));
+        assert!(!session_should_show(
+            started,
+            challenge_since,
+            started + Duration::from_secs(5)
+        ));
+        assert!(
+            session_should_show(started, challenge_since, started + Duration::from_secs(6)),
+            "continuous challenge for the grace period shows"
+        );
+        assert!(
+            session_should_show(started, None, started + Duration::from_secs(12)),
+            "no probe classification at all still shows at the hidden cap"
+        );
+        assert!(!session_should_show(
+            started,
+            None,
+            started + Duration::from_secs(11)
+        ));
+    }
+
+    #[test]
     fn toast_bar_drains_over_its_lifetime() {
         let now = Instant::now();
         let toast = ToastState {
@@ -1845,6 +1966,7 @@ mod tests {
         let ctx = crate::theme::test_context(crate::theme::Mode::Dark);
         let mut app = App {
             library: crate::model::Library::default(),
+            skipped_folders: Vec::new(),
             worker: Worker::spawn(ctx),
             pending: 0,
             batch_failed: 0,
@@ -1923,6 +2045,7 @@ mod tests {
                 games: vec![game(1, true, false)],
                 ..Default::default()
             },
+            skipped_folders: Vec::new(),
             worker: Worker::spawn(ctx),
             pending: 0,
             batch_failed: 0,
@@ -2028,6 +2151,7 @@ mod tests {
                 games: vec![game(1, false, false)],
                 ..Default::default()
             },
+            skipped_folders: Vec::new(),
             worker: Worker::spawn(ctx),
             pending: 0,
             batch_failed: 0,
@@ -2098,6 +2222,7 @@ mod tests {
                 games: vec![game(1, true, false)],
                 ..Default::default()
             },
+            skipped_folders: Vec::new(),
             worker: Worker::spawn(ctx),
             pending: 0,
             batch_failed: 0,

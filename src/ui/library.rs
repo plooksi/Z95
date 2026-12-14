@@ -1,6 +1,8 @@
 //! The library page: header + commands, the "updates available" table and
 //! the virtualized game list (rows, row actions and their helpers).
 
+use std::path::PathBuf;
+
 use eframe::egui::{self, Color32, FontId, RichText, Stroke};
 
 use crate::app::App;
@@ -134,6 +136,86 @@ impl App {
             );
         });
         ui.add_space(16.0);
+
+        // Folders detection skipped, offered for the user to confirm:
+        // detection is a heuristic, so "doesn't look like a game" is a
+        // question, not a verdict. Add-as-game persists an override;
+        // Skip ignores the folder for good. Shown even when the library
+        // is otherwise empty (a watched folder full of unlikely folders
+        // is exactly when this matters).
+        let skipped_here: Vec<PathBuf> = self
+            .skipped_folders
+            .iter()
+            .filter(|path| {
+                self.selected_folder
+                    .as_ref()
+                    .map_or(true, |f| path.starts_with(f))
+            })
+            .cloned()
+            .collect();
+        if !skipped_here.is_empty() {
+            let mut add_requested: Option<PathBuf> = None;
+            let mut skip_requested: Option<PathBuf> = None;
+            widgets::card_frame(p, egui::Margin::same(12)).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} that {} look like a game",
+                        counted(skipped_here.len(), "folder", "folders"),
+                        if skipped_here.len() == 1 { "doesn't" } else { "don't" }
+                    ))
+                    .strong(),
+                );
+                ui.label(
+                    RichText::new(
+                        "These were left out of your library. Add any that actually are \
+                         games, or skip the rest for good.",
+                    )
+                    .small()
+                    .color(p.text_secondary),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("skipped-folders")
+                    .max_height(170.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for path in &skipped_here {
+                            let name = path
+                                .file_name()
+                                .map(|n| model::sanitize(&n.to_string_lossy()))
+                                .unwrap_or_else(|| path.display().to_string());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(name).strong());
+                                    ui.label(
+                                        RichText::new(path.display().to_string())
+                                            .small()
+                                            .color(p.text_secondary),
+                                    );
+                                });
+                                if widgets::button(ui, p, icons::checkmark(), "Add as game", false, true)
+                                    .clicked()
+                                {
+                                    add_requested = Some(path.clone());
+                                }
+                                if widgets::button_text(ui, p, "Skip", false, true)
+                                    .on_hover_text("Not a game — don't offer this folder again.")
+                                    .clicked()
+                                {
+                                    skip_requested = Some(path.clone());
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+            ui.add_space(16.0);
+            if let Some(path) = add_requested {
+                self.add_skipped_as_game(&path);
+            } else if let Some(path) = skip_requested {
+                self.dismiss_skipped_folder(&path);
+            }
+        }
 
         let query = self.search.trim().to_lowercase();
         let visible: Vec<u64> = self

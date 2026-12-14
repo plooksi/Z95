@@ -23,10 +23,12 @@
 //! Sessions start *hidden*: a blocked HTTP request does not mean a human
 //! is needed — the browser's regular user-agent/profile usually loads the
 //! page (or passes an automatic JS challenge) entirely on its own. The
-//! caller polls a probe script (`ready` / `challenge` / `loading`) and
-//! only shows the window once a challenge has persisted, i.e. the user is
-//! actually stuck at a captcha; if the page becomes ready first, the
-//! window never appears at all.
+//! caller polls a probe script (`ready` / `challenge` / `blocked` /
+//! `loading`) and only shows the window once a challenge has persisted,
+//! i.e. the user is actually stuck at a captcha; if the page becomes
+//! ready first, the window never appears at all. A `blocked` answer (a
+//! hard block page offering no solvable check) fails the session at once
+//! instead of leaving it hanging on a dead end.
 
 use std::sync::{Arc, Mutex};
 
@@ -65,12 +67,17 @@ fn extract_script(expected_url: &str) -> String {
 
 /// Script classifying a thread page for the hidden-first flow (see the
 /// module docs): `ready` (the same conditions `extract_script` requires),
-/// `challenge` (Cloudflare's interstitial is showing), or `loading`
+/// `blocked` (Cloudflare's hard block page — "You are unable to access… /
+/// Why have I been blocked?" — offers no solvable check, so the caller
+/// fails fast instead of waiting out the session), `challenge`
+/// (Cloudflare's interstitial is showing), or `loading`
 /// (anything else — still navigating, blank, wandered off).
 fn thread_probe_script(expected_url: &str) -> String {
     let path_json = thread_path_json(expected_url);
     format!(
         "(() => {{ if (location.pathname.startsWith({path_json}) && !!document.querySelector('h1.p-title-value') && !document.title.startsWith('Just a moment')) return 'ready'; \
+         const text = document.body ? document.body.innerText : ''; \
+         if (text.includes('You are unable to access') || text.includes('Why have I been blocked?') || document.title.startsWith('Attention Required')) return 'blocked'; \
          const challenge = document.title.startsWith('Just a moment') || !!document.querySelector('iframe[src*=\"challenges.cloudflare.com\"], .cf-challenge, #challenge-form'); \
          return challenge ? 'challenge' : 'loading'; }})()"
     )
@@ -92,13 +99,18 @@ fn search_extract_script() -> &'static str {
 
 /// Script classifying a search page for the hidden-first flow (see the
 /// module docs): `ready` (the same conditions
-/// `search_extract_script` requires), `challenge` (DuckDuckGo's anomaly
-/// bot-check, or a Cloudflare interstitial, is showing), or `loading`.
+/// `search_extract_script` requires), `blocked` (a hard block page with
+/// no solvable check, as in `thread_probe_script`), `challenge`
+/// (DuckDuckGo's anomaly bot-check, or a Cloudflare interstitial, is
+/// showing), or `loading`.
 fn search_probe_script() -> &'static str {
-    "(() => { const blocked = !!document.querySelector('[class*=\"anomaly\"]') || document.title.startsWith('Just a moment'); \
-     const ready = location.hostname.endsWith('duckduckgo.com') && !blocked && \
+    "(() => { const challenged = !!document.querySelector('[class*=\"anomaly\"]') || document.title.startsWith('Just a moment'); \
+     const ready = location.hostname.endsWith('duckduckgo.com') && !challenged && \
      (!!document.querySelector('a.result__a') || !!document.querySelector('#links, .results')); \
-     if (ready) return 'ready'; return blocked ? 'challenge' : 'loading'; })()"
+     if (ready) return 'ready'; \
+     const text = document.body ? document.body.innerText : ''; \
+     if (text.includes('You are unable to access') || text.includes('Why have I been blocked?') || document.title.startsWith('Attention Required')) return 'blocked'; \
+     return challenged ? 'challenge' : 'loading'; })()"
 }
 
 /// The egui id of the verification pane's embedded view, shared between the
@@ -326,8 +338,9 @@ impl BrowserView {
     }
 
     /// Asks a thread page how far it has got (see `thread_probe_script`)
-    /// and leaves the JSON-serialised answer (`"ready"` / `"challenge"` /
-    /// `"loading"`) in `slot` when the engine answers. Fire-and-forget;
+    /// and leaves the JSON-serialised answer (`"ready"` / `"blocked"` /
+    /// `"challenge"` / `"loading"`) in `slot` when the engine answers.
+    /// Fire-and-forget;
     /// pollers just retry. This is what lets a session stay hidden until
     /// a challenge is actually stuck (see the module docs).
     pub fn request_thread_probe(&self, slot: Arc<Mutex<Option<String>>>, expected_url: &str) {
@@ -413,6 +426,8 @@ mod tests {
         assert!(thread.contains("\"/threads/some-game.247448/\""), "{thread}");
         assert!(thread.contains("h1.p-title-value"), "{thread}");
         assert!(thread.contains("challenges.cloudflare.com"), "{thread}");
+        assert!(thread.contains("Why have I been blocked?"), "{thread}");
+        assert!(thread.contains("'blocked'"), "{thread}");
         assert!(thread.contains("'challenge'"), "{thread}");
         assert!(thread.contains("'loading'"), "{thread}");
         assert!(thread.contains("'ready'"), "{thread}");
@@ -422,6 +437,8 @@ mod tests {
         let search = search_probe_script();
         assert!(search.contains("a.result__a"), "{search}");
         assert!(search.contains("anomaly"), "{search}");
+        assert!(search.contains("Why have I been blocked?"), "{search}");
+        assert!(search.contains("'blocked'"), "{search}");
         assert!(search.contains("'challenge'"), "{search}");
         assert!(search.contains("'loading'"), "{search}");
         assert!(search.contains("'ready'"), "{search}");
