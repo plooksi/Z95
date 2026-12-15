@@ -39,7 +39,7 @@ pub fn fit_text(ui: &Ui, text: &str, font: &FontId, color: Color32, max_width: f
     let chars: Vec<char> = text.chars().collect();
     let (mut lo, mut hi) = (0usize, chars.len());
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let candidate: String = chars[..mid].iter().collect::<String>() + "...";
         if measure(&candidate) <= max_width {
             lo = mid;
@@ -121,6 +121,93 @@ pub fn button_text(
             spinner: false,
         },
     )
+}
+
+/// How long a two-step confirmation stays armed before disarming.
+const CONFIRM_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// State of one two-step confirmation, kept in egui temp memory keyed by
+/// label: `Some(instant)` while armed (first click done, second confirms).
+fn confirm_armed(ui: &Ui, key: &str) -> bool {
+    let id = ui.make_persistent_id(("z95-confirm", key));
+    ui.memory(|memory| memory.data.get_temp::<std::time::Instant>(id))
+        .is_some_and(|armed_at| armed_at.elapsed() < CONFIRM_WINDOW)
+}
+
+fn set_confirm_armed(ui: &Ui, key: &str, armed: bool) {
+    let id = ui.make_persistent_id(("z95-confirm", key));
+    let value = if armed {
+        std::time::Instant::now()
+    } else {
+        // Disarm: an old timestamp reads as expired on the next check.
+        std::time::Instant::now()
+            .checked_sub(CONFIRM_WINDOW * 2)
+            .unwrap_or_else(std::time::Instant::now)
+    };
+    ui.memory_mut(|memory| memory.data.insert_temp(id, value));
+    if armed {
+        ui.ctx().request_repaint_after(CONFIRM_WINDOW);
+    }
+}
+
+/// A destructive-action button requiring two clicks: the first arms it
+/// (label switches to `confirm_label` for a few seconds), the second —
+/// within `CONFIRM_WINDOW` — fires and returns true. One misclick next
+/// to the real control can no longer destroy state.
+pub fn confirm_button_text(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    confirm_label: &str,
+    primary: bool,
+    enabled: bool,
+) -> bool {
+    let armed = confirm_armed(ui, label);
+    let shown = if armed { confirm_label } else { label };
+    if button_text(ui, p, shown, primary, enabled).clicked() {
+        set_confirm_armed(ui, label, !armed);
+        return armed;
+    }
+    false
+}
+
+/// Icon variant of [`confirm_button_text`] (same two-click rule).
+pub fn confirm_button(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: ImageSource<'static>,
+    label: &str,
+    confirm_label: &str,
+    primary: bool,
+    enabled: bool,
+) -> bool {
+    let armed = confirm_armed(ui, label);
+    let shown = if armed { confirm_label } else { label };
+    if button(ui, p, icon, shown, primary, enabled).clicked() {
+        set_confirm_armed(ui, label, !armed);
+        return armed;
+    }
+    false
+}
+
+/// Icon-button variant of the two-click confirmation, keyed per instance
+/// (`key`, e.g. the folder being unwatched) so arming one row cannot arm
+/// another. Returns true on the confirming click.
+pub fn confirm_icon_button(
+    ui: &mut Ui,
+    p: &Palette,
+    icon: ImageSource<'static>,
+    tooltip: &str,
+    confirm_tooltip: &str,
+    key: &str,
+) -> bool {
+    let armed = confirm_armed(ui, key);
+    let shown_tooltip = if armed { confirm_tooltip } else { tooltip };
+    if icon_button(ui, p, icon, shown_tooltip).clicked() {
+        set_confirm_armed(ui, key, !armed);
+        return armed;
+    }
+    false
 }
 
 /// A primary button in its busy state: disabled, with a rotating spinner in
@@ -208,7 +295,7 @@ impl egui::Widget for StyledButton<'_> {
         } else if pressed {
             (
                 p.control_press,
-                Stroke::new(1.5_f32, p.accent),
+                Stroke::new(1.5_f32, p.focus_stroke),
                 p.text,
             )
         } else if hovered {
@@ -260,19 +347,31 @@ impl egui::Widget for StyledButton<'_> {
         }
 
         finish_control(ui, &rect, p, enabled, &response);
+        // Accessibility: name the control for AccessKit (the custom
+        // painting above creates no node on its own).
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, self.label)
+        });
         response
     }
 }
 
 /// Square, borderless icon button: transparent at rest, surface fill on hover.
+/// The tooltip doubles as the accessible name (icon-only controls would
+/// otherwise be unnamed stops for assistive technology).
 pub fn icon_button(ui: &mut Ui, p: &Palette, icon: ImageSource<'static>, tooltip: &str) -> Response {
-    ui.add(StyledIconButton { palette: p, icon })
-        .on_hover_text(tooltip)
+    ui.add(StyledIconButton {
+        palette: p,
+        icon,
+        label: tooltip,
+    })
+    .on_hover_text(tooltip)
 }
 
 struct StyledIconButton<'a> {
     palette: &'a Palette,
     icon: ImageSource<'static>,
+    label: &'a str,
 }
 
 impl egui::Widget for StyledIconButton<'_> {
@@ -298,6 +397,9 @@ impl egui::Widget for StyledIconButton<'_> {
         }
         icons::image(self.icon, tint).paint_at(ui, rect.shrink(8.0));
         finish_control(ui, &rect, p, enabled, &response);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, self.label)
+        });
         response
     }
 }
@@ -419,7 +521,7 @@ fn paint_focus_ring(ui: &Ui, rect: &egui::Rect, p: &Palette, focused: bool) {
         ui.painter().rect_stroke(
             rect.expand(2.0),
             CornerRadius::same(6),
-            Stroke::new(1.5_f32, p.accent),
+            Stroke::new(1.5_f32, p.focus_stroke),
             StrokeKind::Inside,
         );
     }
@@ -478,6 +580,10 @@ pub fn nav_item(
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    // Keyboard focus must be visible here too (the shared controls get
+    // theirs from `finish_control`; this row paints its own).
+    paint_focus_ring(ui, &rect, p, response.has_focus());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
 
     response
 }

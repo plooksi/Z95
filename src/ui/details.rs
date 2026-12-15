@@ -189,7 +189,9 @@ impl App {
                     if widgets::button(ui, p, icons::checkmark(), "Save", true, dirty).clicked() {
                         action = Some(DetailAction::Save);
                     }
-                    if widgets::button(ui, p, icons::arrow_clockwise(), "Check now", false, !game.busy && !game.fetch_paused() && !game.thread_url.is_empty()).clicked() {
+                    // Enabled by the address *as typed* (the handler saves/
+                    // validates it first), not only by a previously saved one.
+                    if widgets::button(ui, p, icons::arrow_clockwise(), "Check now", false, !game.busy && !game.fetch_paused() && !self.edit.url.trim().is_empty()).clicked() {
                         action = Some(DetailAction::Check);
                     }
                     if widgets::button(ui, p, icons::folder(), "Open folder", false, true).clicked() {
@@ -227,10 +229,17 @@ impl App {
                 ui.add_space(16.0);
                 ui.separator();
                 ui.add_space(8.0);
-                if widgets::button(ui, p, icons::delete(), "Forget game", false, true)
-                    .on_hover_text("Remove from the library. The folder won't be re-added automatically.")
-                    .clicked()
-                {
+                // Two-click confirmation: forgetting is irreversible
+                // (thread URL/versions are discarded with the entry).
+                if widgets::confirm_button(
+                    ui,
+                    p,
+                    icons::delete(),
+                    "Forget game",
+                    "Click again to forget",
+                    false,
+                    true,
+                ) {
                     action = Some(DetailAction::Forget);
                 }
             });
@@ -241,7 +250,12 @@ impl App {
 
 fn labeled_input(ui: &mut egui::Ui, p: &Palette, label: &str, value: &mut String) {
     ui.label(RichText::new(label).small().color(p.text_secondary));
-    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+    // Name the field for assistive technology: a painted label above a
+    // field is not an association the accessibility tree can use.
+    let response = ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::TextInput, true, label)
+    });
     ui.add_space(8.0);
 }
 

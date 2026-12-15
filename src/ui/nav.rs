@@ -28,11 +28,19 @@ impl App {
         ui.label(RichText::new("Watched folders").small().color(p.text_secondary));
         ui.add_space(4.0);
 
+        let mut to_remove: Option<PathBuf> = None;
+        // The folder list scrolls: with many watched folders it must not
+        // overflow down over the pinned Settings item at the pane bottom.
+        let folder_scroll_h = (ui.available_height() - 70.0).max(60.0);
+        egui::ScrollArea::vertical()
+            .id_salt("nav-folders")
+            .max_height(folder_scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         if self.library.folders.is_empty() {
             ui.label(RichText::new("No folders yet. Use Add folder to start.").color(p.text_secondary));
         }
 
-        let mut to_remove: Option<PathBuf> = None;
         for folder in &self.library.folders {
             let name = folder
                 .file_name()
@@ -49,11 +57,22 @@ impl App {
                 {
                     new_filter = Some(Some(folder.clone()));
                 }
-                if widgets::icon_button(ui, p, icons::dismiss(), "Stop watching this folder").clicked() {
+                // Two-click confirmation: stop-watching also drops the
+                // folder's games from the library, and the × sits
+                // immediately beside the folder name it acts on.
+                if widgets::confirm_icon_button(
+                    ui,
+                    p,
+                    icons::dismiss(),
+                    "Stop watching this folder",
+                    "Click again to stop watching",
+                    &folder.display().to_string(),
+                ) {
                     to_remove = Some(folder.clone());
                 }
             });
         }
+            });
 
         if let Some(folder) = to_remove {
             self.library.remove_folder(&folder);
@@ -74,6 +93,19 @@ impl App {
                 .clicked()
             {
                 self.settings_open = true;
+            }
+            // A running browser verification owns the central page (see
+            // `ui::shell` precedence): say so here so opening Settings
+            // during one is never mistaken for a stranded session.
+            if self.verify.is_some() {
+                ui.add_space(6.0);
+                let queued = self.verify_queue.len();
+                let text = if queued > 0 {
+                    format!("Browser verification in progress… (+{queued} queued)")
+                } else {
+                    "Browser verification in progress…".to_string()
+                };
+                ui.label(RichText::new(text).small().color(p.accent_text));
             }
         });
     }

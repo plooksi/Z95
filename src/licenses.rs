@@ -51,9 +51,17 @@ pub struct Data {
 static DATA: OnceLock<Data> = OnceLock::new();
 
 /// The embedded listing, parsed once on first use. Falls back to an empty
-/// listing rather than failing if the generated file is ever malformed.
+/// listing rather than failing if the generated file is ever malformed —
+/// but says so: silently empty looked exactly like "no dependencies", and
+/// the completeness test below is the guard that keeps this honest.
 pub fn data() -> &'static Data {
-    DATA.get_or_init(|| serde_json::from_str(RAW).unwrap_or_default())
+    DATA.get_or_init(|| match serde_json::from_str(RAW) {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!("z95: embedded licenses listing is malformed ({e}); showing none");
+            Data::default()
+        }
+    })
 }
 
 #[cfg(test)]

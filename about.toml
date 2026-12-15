@@ -1,8 +1,10 @@
 # cargo-about configuration for generating the license listing shown in
 # Settings > Licenses (assets/licenses.json, embedded at build time).
-# Regenerate after dependency changes with:
+# Regenerate after dependency changes with (the raw cargo-about output is
+# NOT the embedded format — it must go through the slimming step):
 #   cargo install --locked --features cli cargo-about
-#   cargo about generate --format json -o assets/licenses.json --locked
+#   cargo about generate --format json -o licenses.raw.json --locked
+#   python tools/slim_licenses.py licenses.raw.json assets/licenses.json
 accepted = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",

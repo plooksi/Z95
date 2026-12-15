@@ -54,7 +54,7 @@ impl App {
         // previously skipped ones (see `OnboardingState::queue`).
         let candidates = self.onboarding.queue(&self.library.games);
         let Some(id) = candidates.first().copied() else {
-            self.onboarding.open = false;
+            self.onboarding.close();
             return;
         };
         let games = if demo {
@@ -63,7 +63,7 @@ impl App {
             &self.library.games
         };
         let Some(game) = games.iter().find(|g| g.id == id).cloned() else {
-            self.onboarding.open = false;
+            self.onboarding.close();
             return;
         };
         if self.onboarding.current != Some(id) {
@@ -212,10 +212,16 @@ impl App {
                     // Compact global exits: skip everything for good, or defer
                     // everything to the next launch. Details are in the tooltips.
                     ui.horizontal(|ui| {
-                        if widgets::button_text(ui, p, "Skip all", false, true)
-                            .on_hover_text("Skip all remaining games for good. Checks stay paused until a version is added in Details.")
-                            .clicked()
-                        {
+                        // Two-click: skipping *all* remaining games for good
+                        // is the bulk-permanent exit.
+                        if widgets::confirm_button_text(
+                            ui,
+                            p,
+                            "Skip all",
+                            "Click again to skip all",
+                            false,
+                            true,
+                        ) {
                             action = Some(OnboardAction::SkipAll);
                         }
                         ui.label(RichText::new("·").color(p.text_secondary));
@@ -271,6 +277,7 @@ impl App {
             Some(OnboardAction::Skip) => {
                 if let Some(game) = self.onboarding_game_mut(id) {
                     game.onboarding_skipped = true;
+                    game.error = None;
                 }
                 if !demo {
                     self.persist();
@@ -307,19 +314,20 @@ impl App {
                     for game in &mut self.onboarding.demo {
                         if remaining.contains(&game.id) {
                             game.onboarding_skipped = true;
+                            game.error = None;
                         }
                     }
                 } else {
                     self.skip_remaining_onboarding();
                 }
-                self.onboarding.open = false;
+                self.onboarding.close();
                 self.onboarding.current = None;
             }
             Some(OnboardAction::Defer) => {
                 // Mark nothing: the remaining games stay unconfirmed and
                 // unskipped, so they are simply asked again at next launch —
                 // the same state closing the app window would leave behind.
-                self.onboarding.open = false;
+                self.onboarding.close();
                 self.onboarding.current = None;
             }
             None => {}

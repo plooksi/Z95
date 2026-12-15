@@ -69,7 +69,7 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
         // The queue drained (last game answered on the previous frame).
         // (Not merely because a verification is covering the page: that
         // must leave `open` set so onboarding resumes afterwards.)
-        app.onboarding.open = false;
+        app.onboarding.close();
     }
 
     egui::Panel::left("nav")
@@ -119,7 +119,11 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
                 .inner_margin(egui::Margin::same(24)),
         )
         .show(ui, |ui| {
-            if app.verify.is_some() && !app.settings_open {
+            // Verify takes precedence over every other central page
+            // (Settings included): a session — hidden-first included —
+            // must never be stranded invisible with its Cancel button
+            // unreachable behind another page.
+            if app.verify.is_some() {
                 cancel_verify = verify_page(app, ui, &p);
             } else {
                 app.content(ui, &p);
@@ -375,6 +379,9 @@ mod tests {
             pending,
             batch_failed: 0,
             checked_since_summary: Vec::new(),
+            batch_ids: Vec::new(),
+            batch_deferred: Vec::new(),
+            window_dirty_since: None,
             settings: Default::default(),
             window: Default::default(),
             system_dark: true,
@@ -413,9 +420,8 @@ mod tests {
         let output = theme::run_headless(&ctx, Mode::Dark, egui::vec2(1400.0, 800.0), |ui, p| {
             shell(&mut app, ui, *p);
         });
-        // `Drop` for App saves the window placement to the real user config
-        // dir; a test must not do that.
-        std::mem::forget(app);
+        // Dropping is safe: window placement saves from `logic`, not `Drop`.
+        drop(app);
 
         let mut text = String::new();
         shape_texts(&output.shapes, &mut text);

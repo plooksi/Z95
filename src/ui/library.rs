@@ -55,7 +55,7 @@ const ROW_SAFETY_NARROW: f32 = 6.0;
 const SEARCH_FIELD_W: f32 = 220.0;
 
 /// What the user asked for on a game row (or in the updates table).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum RowAction {
     Nothing,
     Select,
@@ -149,7 +149,7 @@ impl App {
             .filter(|path| {
                 self.selected_folder
                     .as_ref()
-                    .map_or(true, |f| path.starts_with(f))
+                    .is_none_or(|f| path.starts_with(f))
             })
             .cloned()
             .collect();
@@ -222,7 +222,7 @@ impl App {
             .library
             .games
             .iter()
-            .filter(|g| self.selected_folder.as_ref().map_or(true, |f| g.folder.starts_with(f)))
+            .filter(|g| self.selected_folder.as_ref().is_none_or(|f| g.folder.starts_with(f)))
             .filter(|g| query.is_empty() || g.name.to_lowercase().contains(&query))
             .map(|g| g.id)
             .collect();
@@ -299,6 +299,7 @@ impl App {
                                 &update_games,
                                 selected,
                                 &mut self.updates_collapsed,
+                                wide,
                             );
                             if let Some(id) = table_select {
                                 select = Some(id);
@@ -567,6 +568,23 @@ fn game_row(
     // transparent and shrink-to-fit, top-aligned within the allocation.
     let (row_rect, _) =
         ui.allocate_exact_size(egui::vec2(list_width, row_height), egui::Sense::hover());
+    // The row's click widget is registered *before* its buttons are drawn:
+    // egui hit-tests in reverse addition order, so a widget registered
+    // after the buttons sits on top of them and steals every press —
+    // the buttons then never see a press and their `clicked()` never
+    // fires (dead buttons, with the row's own select suppressed by the
+    // `over_button` gate at the end). Registered first, the buttons
+    // (added later) win presses on their own rects, and the row wins
+    // everywhere else — the updates table does it this way round too.
+    let hit_rect = row_rect.intersect(ui.clip_rect());
+    let row_response = ui.interact(
+        hit_rect,
+        ui.make_persistent_id(("game-row", game.id)),
+        egui::Sense::click(),
+    );
+    row_response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, game.name.clone())
+    });
     let fill = if selected || hovered {
         p.surface_hover
     } else if striped {
@@ -691,24 +709,32 @@ fn game_row(
         return action;
     }
 
-    // The card's click is read from the pointer state, not from a click-sensing widget. Such a
-    // widget added after the buttons would take their clicks, and one added before them would be
-    // covered by them. Reading the pointer avoids both problems.
-    let (pointer, clicked) = ui
-        .ctx()
-        .input(|i| (i.pointer.hover_pos(), i.pointer.primary_clicked()));
-    // A card scrolled out of view still has a rectangle, so the scroll area's visible region is
-    // checked too. Otherwise a click on the toolbar above the list could select a hidden card.
-    let visible = ui.clip_rect();
-    let on_card = pointer.is_some_and(|pos| rect.contains(pos) && visible.contains(pos));
-
+    // The card's click widget was registered at the top of this fn,
+    // before the buttons (see there for why the order matters): egui's
+    // `clicked()` requires the press to have started *on this row* and
+    // been released on it, so pressing in the search field and releasing
+    // over a row no longer selects that game, and presses on the row's
+    // buttons belong to the buttons. The `over_button` gate below still
+    // covers press-on-body/release-on-button. As a focusable widget the
+    // row also participates in keyboard navigation (Tab to it, Enter/
+    // Space to select) instead of being mouse-only.
+    let response = row_response;
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            hit_rect.expand(1.0),
+            egui::CornerRadius::same(4),
+            egui::Stroke::new(1.5, p.focus_stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let on_card = response.contains_pointer();
     if on_card {
         *hover_next = Some(game.id);
     }
     if on_card && !over_button {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         // Clicking the selected card again does nothing, so unsaved edits in the details are kept.
-        if clicked && !selected {
+        if response.clicked() && !selected {
             return RowAction::Select;
         }
     }
@@ -720,12 +746,42 @@ fn game_row(
 /// its details); the button opens its F95Zone page. Clicking the heading
 /// collapses the table body (`collapsed` is the caller's toggle state).
 /// Returns (selected, open page).
+/// Hover tooltip carrying the full name when a fitted label truncated it:
+/// a truncated identity must be recoverable without opening the game.
+fn name_hover(
+    ui: &mut egui::Ui,
+    left: f32,
+    center_y: f32,
+    width: f32,
+    full: &str,
+    shown: &str,
+) {
+    if shown == full {
+        return;
+    }
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(left, center_y - 10.0),
+        egui::vec2(width.max(1.0), 20.0),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        let (_, resp) = ui.allocate_exact_size(rect.size(), egui::Sense::hover());
+        resp.on_hover_text(full.to_string());
+    });
+}
+
+/// Width of the overlaid "Game page" button in the updates table (icon +
+/// label + padding). Narrow rows reserve only this, not the wide rows'
+/// whole status block — reserving 228px for a ~122px button crushed the
+/// name column to ~94px at minimum window widths.
+const TABLE_BUTTON_W: f32 = 122.0;
+
 fn updates_table(
     ui: &mut egui::Ui,
     p: &Palette,
     updates: &[&Game],
     selected: Option<u64>,
     collapsed: &mut bool,
+    wide_layout: bool,
 ) -> (Option<u64>, Option<u64>) {
     let mut select = None;
     let mut open_page = None;
@@ -755,18 +811,16 @@ fn updates_table(
             let width = ui.available_width();
             let latest_right = width - pad - STATUS_BLOCK_W - gap;
             let installed_right = latest_right - VERSION_COL_W - gap;
-            // Wide layout needs the name column plus both version columns
-            // plus the status/buttons reserve; below that the columns would
-            // collide and paint outside the card, so rows stack like the
-            // narrow game rows (name over a versions line).
-            let wide_table = width
-                >= pad + 120.0 + gap + VERSION_COL_W + gap + VERSION_COL_W + gap
-                    + STATUS_BLOCK_W
-                    + pad;
+            // One wide/narrow decision for the whole list (the caller's,
+            // from the list width): deciding again here from the table's
+            // own width with a different threshold made table and rows
+            // disagree in the band between the two thresholds, breaking
+            // the column-alignment invariant both layouts claim.
+            let wide_table = wide_layout;
             let name_w = if wide_table {
                 (installed_right - VERSION_COL_W - pad).max(40.0)
             } else {
-                (width - pad - STATUS_BLOCK_W - gap).max(40.0)
+                (width - pad - TABLE_BUTTON_W - gap).max(40.0)
             };
 
             // Heading: also the collapse toggle (full-width click target).
@@ -881,7 +935,7 @@ fn updates_table(
                 painter.text(
                     egui::pos2(rect.left() + pad, rect.center().y),
                     egui::Align2::LEFT_CENTER,
-                    name,
+                    name.clone(),
                     body.clone(),
                     p.text,
                 );
@@ -917,6 +971,7 @@ fn updates_table(
                     p.accent_text,
                 );
                 // After the painter's last use above (the scope needs &mut ui).
+                name_hover(ui, rect.left() + pad, rect.center().y, name_w, &game.name, &name);
                 if warn_version {
                     let icon_rect = egui::Rect::from_center_size(
                         egui::pos2(rect.left() + installed_left + 8.0, rect.center().y),
@@ -945,10 +1000,11 @@ fn updates_table(
                     painter.text(
                         egui::pos2(rect.left() + pad, rect.top() + 18.0),
                         egui::Align2::LEFT_CENTER,
-                        name,
+                        name.clone(),
                         body.clone(),
                         p.text,
                     );
+                    name_hover(ui, rect.left() + pad, rect.top() + 18.0, name_w, &game.name, &name);
                 }
                 let warn_version = !game.version_confirmed || game.update_suspected;
                 let text_x = if warn_version { pad + 24.0 } else { pad };
@@ -1187,7 +1243,7 @@ mod tests {
     use crate::model::test_game as game;
     use crate::theme;
 
-    use super::{game_row_height, game_row, updates_table, egui};
+    use super::{RowAction, game_row_height, game_row, updates_table, egui};
 
     /// The virtualized list pitches rows at `game_row_height` — if a real row's
     /// content ever grows taller than that estimate, rows would paint over each
@@ -1234,6 +1290,110 @@ mod tests {
         }
     }
 
+    /// Regression: clicking a row's buttons must fire the button, not be
+    /// swallowed by the row's own click widget. The row interact is
+    /// registered before the buttons are drawn (egui hit-tests in reverse
+    /// addition order); registered after them it stole every press and
+    /// both "Check" and "Game page" in the main list were dead, while
+    /// the updates table (which allocates its row response first) worked.
+    /// Simulates real press/release input at the row body and across the
+    /// button block, on a fresh context per point.
+    #[test]
+    fn row_buttons_receive_their_clicks_and_body_selects() {
+        let mut game = game(1, true, false);
+        game.latest_version = Some("v2.0".into()); // update -> Game page shown
+
+        let click_at = |pos: egui::Pos2| -> RowAction {
+            let ctx = theme::test_context(theme::Mode::Dark);
+            let p = crate::theme::palette(theme::Mode::Dark, crate::theme::f95_red());
+            let mut action = RowAction::Nothing;
+            let mut row_height = 0.0f32;
+            let mut time = 0.0f64;
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 0.016;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 800.0),
+                    )),
+                    events,
+                    time: Some(time),
+                    predicted_dt: 0.016,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if row_height == 0.0 {
+                            row_height = game_row_height(ui, &p, true);
+                        }
+                        let rect = egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(900.0, 400.0),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                            let mut hover = None;
+                            action = game_row(
+                                ui,
+                                &p,
+                                &game,
+                                false,
+                                false,
+                                false,
+                                true,
+                                row_height,
+                                900.0,
+                                egui::CornerRadius::ZERO,
+                                &mut hover,
+                            );
+                        });
+                    });
+                });
+                output.textures_delta.clear();
+            };
+            frame(vec![]); // warm-up: steady-state layout/ids
+            frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ]);
+            frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }]);
+            action
+        };
+
+        // Row body selects.
+        assert_eq!(
+            click_at(egui::pos2(60.0, 30.0)),
+            RowAction::Select,
+            "press/release on the row body must select"
+        );
+
+        // Somewhere in the button block (lower right of the wide row) both
+        // buttons must be reachable, and no button-area click may degrade
+        // into a select.
+        let mut saw_check = false;
+        let mut saw_page = false;
+        for x in [660.0, 710.0, 760.0, 810.0, 855.0] {
+            for y in [58.0, 72.0, 86.0] {
+                match click_at(egui::pos2(x, y)) {
+                    RowAction::Check => saw_check = true,
+                    RowAction::OpenPage => saw_page = true,
+                    _other => {}
+                }
+            }
+        }
+        assert!(saw_page, "Game page button never fired in the main row");
+        assert!(saw_check, "Check button never fired in the main row");
+    }
+
     /// The updates table renders (header + a row with an update available and
     /// its Game page button) without panicking.
     #[test]
@@ -1246,7 +1406,7 @@ mod tests {
         let output =
             theme::run_headless(&ctx, theme::Mode::Dark, egui::vec2(900.0, 600.0), |ui, p| {
                 let mut collapsed = false;
-                let (select, open) = updates_table(ui, p, &[&game], None, &mut collapsed);
+                let (select, open) = updates_table(ui, p, &[&game], None, &mut collapsed, true);
                 assert_eq!((select, open), (None, None));
                 assert!(!collapsed);
             });
@@ -1256,7 +1416,7 @@ mod tests {
         // the side-by-side columns colliding outside the card.
         let narrow = theme::run_headless(&ctx, theme::Mode::Dark, egui::vec2(420.0, 600.0), |ui, p| {
             let mut collapsed = false;
-            let _ = updates_table(ui, p, &[&game], None, &mut collapsed);
+            let _ = updates_table(ui, p, &[&game], None, &mut collapsed, true);
         });
         assert!(!narrow.shapes.is_empty());
     }

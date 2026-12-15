@@ -34,11 +34,20 @@ impl App {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(8.0);
-                    if widgets::button_text(ui, p, "Reset to default settings", false, true)
-                        .clicked()
-                    {
+                    if widgets::confirm_button_text(
+                        ui,
+                        p,
+                        "Reset to default settings",
+                        "Click again to reset",
+                        false,
+                        true,
+                    ) {
                         self.settings = settings::Settings::default();
                         self.save_settings();
+                        self.notify(
+                            crate::widgets::Severity::Success,
+                            "Settings reset to defaults",
+                        );
                     }
                 });
 
@@ -194,7 +203,11 @@ impl App {
                     )
                     .clicked()
                 {
+                    // Onboarding is full-screen: close Settings so the
+                    // showing never starts invisibly behind it.
+                    self.settings_open = false;
                     self.onboarding.start(true);
+                    self.onboarding.snapshot_queue(&self.library.games);
                 }
             });
         });

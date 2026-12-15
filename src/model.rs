@@ -196,8 +196,26 @@ impl Game {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+/// On-disk library format version. Bump only for breaking changes;
+/// additive fields migrate via `#[serde(default)]` without a bump.
+pub(crate) const LIBRARY_SCHEMA_VERSION: u32 = 1;
+
+fn default_schema_version() -> u32 {
+    LIBRARY_SCHEMA_VERSION
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Library {
+    /// On-disk format version (see `LIBRARY_SCHEMA_VERSION`). Files from
+    /// before versioning simply lack the field and load as version 1.
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    /// Next game id to hand out. Monotonic and never reused (see
+    /// `Library::next_id`): forgetting the highest-id game must not let a
+    /// later admission recycle its id while a check result for the old
+    /// game is still in flight.
+    #[serde(default)]
+    pub next_game_id: u64,
     /// Folders the user asked us to watch. Each immediate subfolder that
     /// looks like a game (see `looks_like_game`) becomes a game entry.
     #[serde(default)]
@@ -207,6 +225,14 @@ pub struct Library {
     pub ignored: Vec<PathBuf>,
     /// Creation times of forgotten folders. Matching by time keeps a renamed forgotten
     /// folder ignored too.
+    ///
+    /// Deprecated/inert: matching on second-truncated creation times to
+    /// exile a forgotten folder also exiles every *other* folder created
+    /// in the same second (a batch extraction), including tracked games,
+    /// which were then deleted as unmatched. `forget_game` no longer
+    /// records here and scans no longer consult this list (kept only so
+    /// old files round-trip); a renamed forgotten folder may be offered
+    /// once more — the lesser evil, as with `ignore_folder`.
     #[serde(default)]
     pub ignored_created: Vec<u64>,
     /// Subfolders the user confirmed *are* games despite not looking like
@@ -222,6 +248,21 @@ pub struct Library {
     /// (and forgotten again when the folder disappears).
     #[serde(skip)]
     pub skipped_reported: Vec<PathBuf>,
+}
+
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            schema_version: LIBRARY_SCHEMA_VERSION,
+            next_game_id: 0,
+            folders: Vec::new(),
+            ignored: Vec::new(),
+            ignored_created: Vec::new(),
+            forced: Vec::new(),
+            games: Vec::new(),
+            skipped_reported: Vec::new(),
+        }
+    }
 }
 
 /// What a scan changed. Used to tell the user what happened.
@@ -240,6 +281,12 @@ pub struct ScanReport {
     /// Display names of subfolders skipped because nothing in them looks
     /// like a game (see `looks_like_game`), reported once per folder.
     pub skipped: Vec<String>,
+    /// Watched folders that could not be read at all this scan (a
+    /// disconnected drive, a changed drive letter, an AV lock). Games
+    /// under them are *kept* (see `Library::scan`): an unreadable root is
+    /// indistinguishable from an empty one, and deleting its games on a
+    /// transient read failure would destroy their thread URLs/versions.
+    pub unreachable_roots: Vec<String>,
 }
 
 impl ScanReport {
@@ -252,46 +299,208 @@ impl ScanReport {
     }
 }
 
+/// Path equality for identity decisions (watched roots, ignored/forced
+/// folders, scan matching): lexical comparison is enough for the common
+/// case, but on Windows `C:\Games` and `c:\games\` are the same folder
+/// and a case-sensitive compare would duplicate games or silently no-op
+/// a remove/ignore. Normalises case and separators (and a trailing
+/// separator) before comparing; junctions/8.3 names are not resolved.
+pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    fn norm(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        s.trim_end_matches('/').to_lowercase()
+    }
+    norm(a) == norm(b)
+}
+
+fn path_list_contains(list: &[PathBuf], path: &Path) -> bool {
+    list.iter().any(|p| paths_equal(p, path))
+}
+
 impl Library {
     pub fn load() -> Self {
-        let path = if config_path().exists() {
-            config_path()
-        } else {
-            legacy_config_path()
+        // The legacy (pre-rename) file is only a fallback: used when the
+        // current file is absent *or* had to be quarantined as corrupt.
+        if let Some(library) = Self::load_from_path(&config_path()) {
+            return library;
+        }
+        Self::load_from_path(&legacy_config_path()).unwrap_or_default()
+    }
+
+    /// Loads a library from `path`, tolerantly: a wholly unparseable file
+    /// is quarantined by `load_json_at` and yields `None` (the caller
+    /// falls back, never overwriting the bad bytes); a parseable file
+    /// with individual malformed game records keeps every record that
+    /// parses and drops only the broken ones (their ids are reported to
+    /// stderr), instead of losing the whole library to one bad entry.
+    pub(crate) fn load_from_path(path: &Path) -> Option<Self> {
+        let text = fs::read_to_string(path).ok()?;
+        let value: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(e) => {
+                eprintln!(
+                    "z95: {} is corrupt ({e}); quarantining it",
+                    path.display()
+                );
+                crate::settings::quarantine_file(path);
+                return None;
+            }
         };
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let mut library = Self::from_json_value(&value);
+        library.sanitize_loaded();
+        Some(library)
+    }
+
+    /// Builds a library from an already-parsed JSON value, record by
+    /// record: one malformed game (or folder entry) is dropped and
+    /// reported, never fatal to the rest.
+    fn from_json_value(value: &serde_json::Value) -> Self {
+        fn paths(value: &serde_json::Value, key: &str) -> Vec<PathBuf> {
+            value
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(PathBuf::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        let mut games = Vec::new();
+        let mut dropped = 0usize;
+        if let Some(items) = value.get("games").and_then(|v| v.as_array()) {
+            for item in items {
+                match serde_json::from_value::<Game>(item.clone()) {
+                    Ok(game) => games.push(game),
+                    Err(e) => {
+                        dropped += 1;
+                        eprintln!("z95: dropping malformed game record in library file: {e}");
+                    }
+                }
+            }
+        }
+        if dropped > 0 {
+            eprintln!("z95: dropped {dropped} malformed game record(s) from the library file");
+        }
+        Self {
+            schema_version: value
+                .get("schema_version")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(LIBRARY_SCHEMA_VERSION),
+            next_game_id: value
+                .get("next_game_id")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            folders: paths(value, "folders"),
+            ignored: paths(value, "ignored"),
+            ignored_created: value
+                .get("ignored_created")
+                .and_then(|v| v.as_array())
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_u64())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            forced: paths(value, "forced"),
+            games,
+            skipped_reported: Vec::new(),
+        }
+    }
+
+    /// Post-load invariants for hand-edited/duplicated files: decision
+    /// lists are deduplicated; duplicate game ids (or id 0) are reassigned
+    /// fresh monotonic ids; duplicate folders keep the first game; and
+    /// `next_game_id` is raised past every live id so it can never hand
+    /// out an id that is in use or was used by a since-removed game.
+    fn sanitize_loaded(&mut self) {
+        fn dedupe(list: &mut Vec<PathBuf>) {
+            let mut seen: Vec<PathBuf> = Vec::new();
+            list.retain(|p| {
+                if path_list_contains(&seen, p) {
+                    false
+                } else {
+                    seen.push(p.clone());
+                    true
+                }
+            });
+        }
+        dedupe(&mut self.folders);
+        dedupe(&mut self.ignored);
+        dedupe(&mut self.forced);
+        self.ignored_created.sort_unstable();
+        self.ignored_created.dedup();
+
+        let mut max_id = self.games.iter().map(|g| g.id).max().unwrap_or(0);
+        self.next_game_id = self.next_game_id.max(max_id.saturating_add(1)).max(1);
+        let mut seen_ids: Vec<u64> = Vec::new();
+        let mut seen_folders: Vec<PathBuf> = Vec::new();
+        self.games.retain(|game| {
+            if path_list_contains(&seen_folders, &game.folder) {
+                eprintln!(
+                    "z95: dropping duplicate library entry for folder {}",
+                    game.folder.display()
+                );
+                return false;
+            }
+            seen_folders.push(game.folder.clone());
+            true
+        });
+        for game in &mut self.games {
+            if game.id == 0 || seen_ids.contains(&game.id) {
+                game.id = self.next_game_id;
+                self.next_game_id = self.next_game_id.saturating_add(1);
+                max_id = max_id.max(game.id);
+            }
+            seen_ids.push(game.id);
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = config_path();
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        // Write to a temporary file first, like settings saving, so a crash
-        // mid-write can't corrupt the library.
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, json)?;
-        fs::rename(&temp, &path)
+        self.save_to_path(&config_path())
     }
 
-    fn next_id(&self) -> u64 {
-        self.games.iter().map(|g| g.id).max().unwrap_or(0) + 1
+    pub(crate) fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        // Crash-safe save shared with settings: unique temp + fsync +
+        // `.bak` of the previous file + atomic rename (see
+        // `settings::save_json_at`). The schema version on disk is always
+        // the current one.
+        let mut snapshot = self.clone();
+        snapshot.schema_version = LIBRARY_SCHEMA_VERSION;
+        crate::settings::save_json_at(path, &snapshot)
+    }
+
+    /// Hands out the next game id. Monotonic for the life of the library
+    /// file: never `max+1` over *current* games, so removing the
+    /// highest-id game cannot recycle its id onto a new admission while
+    /// an in-flight check result addressed to the old id still exists.
+    fn next_id(&mut self) -> u64 {
+        let max_live = self.games.iter().map(|g| g.id).max().unwrap_or(0);
+        self.next_game_id = self
+            .next_game_id
+            .max(max_live.saturating_add(1))
+            .max(1);
+        let id = self.next_game_id;
+        self.next_game_id = self.next_game_id.saturating_add(1);
+        id
     }
 
     /// Adds a watched folder and scans it.
     pub fn add_folder(&mut self, path: PathBuf) -> ScanReport {
-        if !self.folders.contains(&path) {
+        if !path_list_contains(&self.folders, &path) {
             self.folders.push(path);
         }
         self.scan()
     }
 
     pub fn remove_folder(&mut self, folder: &Path) {
-        self.folders.retain(|f| f.as_path() != folder);
+        self.folders.retain(|f| !paths_equal(f, folder));
         // Drop only games the removed folder actually covered: a game under a
         // remaining (e.g. nested) watched folder stays, facts intact.
         let remaining = self.folders.clone();
@@ -304,10 +513,19 @@ impl Library {
     pub fn forget_game(&mut self, id: u64) {
         if let Some(pos) = self.games.iter().position(|g| g.id == id) {
             let game = self.games.remove(pos);
-            if let Some(created) = game.created {
-                self.ignored_created.push(created);
+            // Path-only, exactly like `ignore_folder`: recording the
+            // folder's second-truncated creation time would exile every
+            // other folder created in that same second (one batch
+            // extraction creates many) — including tracked games, which
+            // the next scan then deleted as unmatched. A renamed
+            // forgotten folder may be re-offered once; that is the lesser
+            // evil. Also drop any forced admission and skip-report for
+            // the folder so it cannot sit in limbo (forced yet ignored).
+            if !path_list_contains(&self.ignored, &game.folder) {
+                self.ignored.push(game.folder.clone());
             }
-            self.ignored.push(game.folder);
+            self.forced.retain(|p| !paths_equal(p, &game.folder));
+            self.skipped_reported.retain(|p| !paths_equal(p, &game.folder));
         }
     }
 
@@ -328,11 +546,11 @@ impl Library {
                 if !path.is_dir() || skipped.contains(&path) {
                     continue;
                 }
-                let created = created_secs(&path);
-                let decided = self.games.iter().any(|g| g.folder == path)
-                    || self.ignored.contains(&path)
-                    || created.is_some_and(|c| self.ignored_created.contains(&c))
-                    || self.forced.contains(&path);
+                // Path-only decisions (see `forget_game`): a shared
+                // creation second must never mark a neighbour decided.
+                let decided = self.games.iter().any(|g| paths_equal(&g.folder, &path))
+                    || path_list_contains(&self.ignored, &path)
+                    || path_list_contains(&self.forced, &path);
                 if !decided && !looks_like_game(&path) {
                     skipped.push(path);
                 }
@@ -349,10 +567,12 @@ impl Library {
     /// second-granularity creation time here would force-admit untouched
     /// neighbours created in the same second.)
     pub fn force_game_folder(&mut self, folder: &Path) {
-        if !self.forced.iter().any(|p| p.as_path() == folder) {
+        if !path_list_contains(&self.forced, folder) {
             self.forced.push(folder.to_path_buf());
         }
-        self.skipped_reported.retain(|p| p != folder);
+        // Forcing a folder decides it: it must not also sit on the ignored list.
+        self.ignored.retain(|p| !paths_equal(p, folder));
+        self.skipped_reported.retain(|p| !paths_equal(p, folder));
     }
 
     /// The user confirmed this folder is not a game (or not one they want
@@ -363,10 +583,13 @@ impl Library {
     /// from scans too. A renamed dismissed folder may be offered once
     /// more — the lesser evil.
     pub fn ignore_folder(&mut self, folder: &Path) {
-        if !self.ignored.iter().any(|p| p.as_path() == folder) {
+        if !path_list_contains(&self.ignored, folder) {
             self.ignored.push(folder.to_path_buf());
         }
-        self.skipped_reported.retain(|p| p != folder);
+        // Ignoring decides the opposite way: drop any forced admission so
+        // the folder cannot be both forced and ignored (limbo).
+        self.forced.retain(|p| !paths_equal(p, folder));
+        self.skipped_reported.retain(|p| !paths_equal(p, folder));
     }
 
     /// Brings the library in line with the disk.
@@ -381,14 +604,27 @@ impl Library {
     /// - A game whose folder can't be found at all (neither at its old path nor under
     ///   a new name) is removed from the library. It is not added to the ignored list,
     ///   so if the folder comes back it is simply scanned as a new game again.
+    ///   Exception: a game under an unreadable watched root (or with an
+    ///   ambiguous same-second rename) is kept with its metadata intact —
+    ///   a transient read failure must never look like a deletion.
     pub fn scan(&mut self) -> ScanReport {
         let mut report = ScanReport::default();
 
         // Every subfolder of every watched folder that hasn't been forgotten.
+        // Roots that cannot be read are remembered: a missing/unreadable
+        // root contributes nothing to `found`, which is indistinguishable
+        // from an empty one — but deleting every game under it on one
+        // transient failure (drive asleep, letter changed, AV lock) would
+        // permanently destroy their thread URLs and confirmed versions.
         let mut found: Vec<(PathBuf, Option<u64>)> = Vec::new();
+        let mut unreadable_roots: Vec<PathBuf> = Vec::new();
         for root in &self.folders {
-            let Ok(entries) = fs::read_dir(root) else {
-                continue;
+            let entries = match fs::read_dir(root) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    unreadable_roots.push(root.clone());
+                    continue;
+                }
             };
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -396,13 +632,18 @@ impl Library {
                     continue;
                 }
                 let created = created_secs(&path);
-                let forgotten = self.ignored.contains(&path)
-                    || created.map_or(false, |c| self.ignored_created.contains(&c));
+                // Path-only forgetting (see `forget_game`): a shared
+                // creation second must never exile a neighbour folder.
+                let forgotten = path_list_contains(&self.ignored, &path);
                 if !forgotten {
                     found.push((path, created));
                 }
             }
         }
+        report.unreachable_roots = unreadable_roots
+            .iter()
+            .map(|p| folder_name(p))
+            .collect();
 
         // Forget skip-reports for folders that are gone (if one comes back
         // still gameless, reporting it once again is correct).
@@ -411,13 +652,21 @@ impl Library {
         // 1. Games whose folder is still where it was.
         let mut claimed = vec![false; found.len()];
         let mut matched = vec![false; self.games.len()];
+        // Games kept despite no match below (unreadable root, or an
+        // ambiguous rename): their metadata must survive the scan.
+        let mut keep_unmatched = vec![false; self.games.len()];
         for (gi, game) in self.games.iter_mut().enumerate() {
-            if let Some(fi) = found.iter().position(|(path, _)| *path == game.folder) {
+            if let Some(fi) = found
+                .iter()
+                .position(|(path, _)| paths_equal(path, &game.folder))
+            {
                 matched[gi] = true;
                 claimed[fi] = true;
-                if game.created.is_none() {
-                    game.created = found[fi].1;
-                }
+                // Always refresh: a folder deleted and re-extracted at
+                // the same path has a new creation time, and keeping the
+                // stale one would break later rename matching. (The
+                // fingerprint observation below still notices the swap.)
+                game.created = found[fi].1.or(game.created);
                 // Files changed in place (a manual update, an external
                 // patcher) leave the folder name — and every other scan
                 // signal — untouched: the fingerprint is how that shows up.
@@ -427,22 +676,91 @@ impl Library {
             }
         }
 
-        // 2. Games whose folder moved. A folder keeps its creation time when renamed, so an
-        //    unclaimed folder with the same creation time is the same game.
-        for (gi, game) in self.games.iter_mut().enumerate() {
+        // 2. Games whose folder moved. A folder keeps its creation time when
+        //    renamed, so an unclaimed folder with the same creation time is
+        //    usually the same game — but creation times are only
+        //    second-granular, so a batch extraction makes many folders
+        //    share one. Taking the *first* same-second folder would let
+        //    game A steal game B's folder (and metadata) while B is
+        //    deleted. So: an unambiguous 1:1 same-second match is taken
+        //    directly; an ambiguous one must be corroborated — uniquely
+        //    by folder fingerprint, else uniquely by parsed folder name —
+        //    and if nothing corroborates uniquely the game is kept
+        //    unmatched (step 3) rather than mis-attributed.
+        for gi in 0..self.games.len() {
             if matched[gi] {
                 continue;
             }
-            let Some(created) = game.created else {
+            let created = self.games[gi].created;
+            let Some(created) = created else {
                 continue;
             };
-            let Some(fi) = found
+            let candidates: Vec<usize> = found
                 .iter()
                 .enumerate()
-                .position(|(i, (_, c))| !claimed[i] && *c == Some(created))
-            else {
+                .filter(|(i, (_, c))| !claimed[*i] && *c == Some(created))
+                .map(|(i, _)| i)
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            let games_sharing = self
+                .games
+                .iter()
+                .enumerate()
+                .filter(|(oj, other)| !matched[*oj] && other.created == Some(created))
+                .count();
+            let chosen: Option<usize> = if candidates.len() == 1 && games_sharing == 1 {
+                Some(candidates[0])
+            } else {
+                // Corroboration needs the game's stored identity signals.
+                let (stored_fp, stored_name) = {
+                    let game = &self.games[gi];
+                    (game.folder_fingerprint.clone(), parse_folder_name(&folder_name(&game.folder)).0)
+                };
+                let by_fingerprint: Vec<usize> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|&fi| {
+                        !stored_fp.is_empty()
+                            && folder_fingerprint(&found[fi].0) == stored_fp
+                    })
+                    .collect();
+                if by_fingerprint.len() == 1 {
+                    Some(by_fingerprint[0])
+                } else {
+                    let by_name: Vec<usize> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|&fi| {
+                            parse_folder_name(&folder_name(&found[fi].0)).0 == stored_name
+                        })
+                        .collect();
+                    if by_name.len() == 1 {
+                        // The candidate must not equally name-match another
+                        // unmatched game with the same creation second.
+                        let name_shared = self.games.iter().enumerate().any(|(oj, other)| {
+                            oj != gi
+                                && !matched[oj]
+                                && other.created == Some(created)
+                                && parse_folder_name(&folder_name(&other.folder)).0
+                                    == stored_name
+                        });
+                        if name_shared { None } else { Some(by_name[0]) }
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some(fi) = chosen else {
+                // Ambiguous: keep the game (metadata intact at its old
+                // path) instead of guessing another game's folder.
+                if candidates.len() > 1 || games_sharing > 1 {
+                    keep_unmatched[gi] = true;
+                }
                 continue;
             };
+            let game = &mut self.games[gi];
 
             claimed[fi] = true;
             let new_path = found[fi].0.clone();
@@ -476,7 +794,16 @@ impl Library {
         let mut removed_names = Vec::new();
         let mut index = 0;
         self.games.retain(|game| {
-            let keep = matched[index];
+            // Kept despite no match when: a rename was ambiguous (step 2),
+            // its folder is under a root that could not be read this scan
+            // (transient disappearance must not destroy metadata), or its
+            // folder demonstrably still exists on disk.
+            let keep = matched[index]
+                || keep_unmatched[index]
+                || unreadable_roots
+                    .iter()
+                    .any(|root| game.folder.starts_with(root))
+                || game.folder.is_dir();
             index += 1;
             if !keep {
                 removed_names.push(game.name.clone());
@@ -498,7 +825,7 @@ impl Library {
             if claimed[fi] {
                 continue;
             }
-            let forced = self.forced.contains(path);
+            let forced = path_list_contains(&self.forced, path);
             if !forced && !looks_like_game(path) {
                 if !self.skipped_reported.contains(path) {
                     self.skipped_reported.push(path.clone());
@@ -587,11 +914,14 @@ pub fn looks_like_game(folder: &Path) -> bool {
                 content_dir = true;
             }
             if name == "game" {
-                // Ren'Py: scripts live in game/ (.rpyc compiled, .rpy source).
+                // Ren'Py: scripts live in game/ (.rpyc compiled, .rpy source,
+                // or a portable build holding only .rpa archives).
                 if let Ok(scripts) = fs::read_dir(&path) {
                     for script in scripts.flatten() {
                         match script.path().extension().and_then(|e| e.to_str()) {
-                            Some(e) if e.eq_ignore_ascii_case("rpyc") => renpy_compiled = true,
+                            Some(e) if e.eq_ignore_ascii_case("rpyc") || e.eq_ignore_ascii_case("rpa") => {
+                                renpy_compiled = true
+                            }
                             Some(e) if e.eq_ignore_ascii_case("rpy") => renpy_source = true,
                             _ => {}
                         }
@@ -600,7 +930,28 @@ pub fn looks_like_game(folder: &Path) -> bool {
             }
         } else if path.is_file() {
             match ext.as_deref() {
-                Some("exe" | "pck" | "wolf" | "swf" | "jar") => strong = true,
+                // An installer/uninstaller alone is not a game (installers
+                // sit next to games far more often than they replace one);
+                // shebang launchers are the Unix entry-point convention.
+                Some("exe") => {
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_ascii_lowercase);
+                    if !matches!(
+                        stem.as_deref(),
+                        Some(
+                            "setup" | "install" | "installer" | "uninstall" | "unins000"
+                                | "update" | "patch"
+                        )
+                    ) {
+                        strong = true;
+                    }
+                }
+                Some("pck" | "wolf" | "swf" | "jar") => strong = true,
+                Some("sh") if matches!(name.as_str(), "start.sh" | "run.sh" | "launch.sh") => {
+                    python_entry = true;
+                }
                 Some("html" | "htm") => {
                     any_html = true;
                     if name == "index.html" || name == "index.htm" {
@@ -728,6 +1079,13 @@ pub fn folder_fingerprint(folder: &Path) -> String {
         }
     }
     sentinels.sort();
+    if sentinels.is_empty() {
+        // No sentinels at all: hashing the empty set would yield a
+        // constant that baselines odd-layout games as permanently
+        // "unchanged". "" is the established "no observation" signal
+        // (`observe_folder` ignores it), so report that instead.
+        return String::new();
+    }
     // FNV-1a (64-bit): no new dependency for a change-detection hash.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
@@ -782,7 +1140,20 @@ pub fn sanitize(text: &str) -> String {
 }
 
 fn is_bidi_override(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    matches!(
+        c,
+        // Bidi overrides/isolates, plus invisible format characters that
+        // can glue or split words deceptively: ZWSP, ZWNJ/ZWJ are kept in
+        // scripts that need them, but BOM, LRM/RLM and word joiner are not.
+        '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200B}'
+            | '\u{FEFF}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2060}'
+            | '\u{00AD}'
+    )
 }
 
 /// Platform tags games' folders and thread titles carry ("-pc", "Win",
@@ -802,13 +1173,36 @@ pub fn parse_folder_name(raw: &str) -> (String, Option<String>) {
     let re = VERSION.get_or_init(|| {
         Regex::new(r"(?i)[-_ .]*[\[(]?(v?\d+(?:\.\d+)+[a-z0-9.]*)[])]?").unwrap()
     });
+    // A bare v-prefixed number ("Game-v2-pc") is a version too; a bare
+    // number without the v is part of a title ("Game 2") and is not.
+    static VERSION_V_ONLY: OnceLock<Regex> = OnceLock::new();
+    let v_re = VERSION_V_ONLY.get_or_init(|| {
+        // The terminator excludes '.' so a dotted version ("v0.5") is
+        // never half-matched as the bare-v form ("v0").
+        Regex::new(r"(?i)[-_ .]*[\[(]?(v\d+(?:[a-z]\d*)?)[])]?(?:[-_ ]|$)").unwrap()
+    });
 
-    let version = re
-        .captures(raw)
-        .map(|c| c[1].trim_end_matches('.').to_string());
+    // Prefer the *last* v-prefixed version when several numbers are
+    // present ("Game 2024.05.13 v1.0" is version v1.0, not the date),
+    // else the last dotted version.
+    let version = {
+        let dotted: Vec<String> = re
+            .captures_iter(raw)
+            .map(|c| c[1].trim_end_matches('.').to_string())
+            .collect();
+        let v_only: Vec<String> = v_re
+            .captures_iter(raw)
+            .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+            .collect();
+        v_only
+            .last()
+            .cloned()
+            .or_else(|| dotted.last().cloned())
+    };
 
     let cleaned = sanitize(raw);
-    let without_version = re.replace_all(&cleaned, " ");
+    let stripped_dotted = re.replace_all(&cleaned, " ");
+    let without_version = v_re.replace_all(&stripped_dotted, " ");
     let spaced = without_version.replace('_', " ");
     let mut tokens: Vec<&str> = spaced.split_whitespace().collect();
     while matches!(
@@ -819,34 +1213,148 @@ pub fn parse_folder_name(raw: &str) -> (String, Option<String>) {
     ) {
         tokens.pop();
     }
+    // (Multi-tag suffixes glued on with '-' are stripped from the joined
+    // name below.)
     let name = tokens.join(" ");
     let name = name
         .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
         .to_string();
+    // Multi-tag suffixes glued on with '-' ("Game-pc-windows"): strip
+    // whole trailing '-tag' segments while the tail is a platform tag.
+    let mut name = name;
+    while let Some(dash) = name.rfind('-') {
+        if dash == 0 {
+            break;
+        }
+        let tail = name[dash + 1..].to_lowercase();
+        if !PLATFORM_TAGS.contains(&tail.as_str()) {
+            break;
+        }
+        name.truncate(dash);
+    }
+    let name = name;
 
+    let name = name.trim_end().to_string();
     let name = if name.is_empty() { sanitize(raw) } else { name };
     (name, version)
 }
 
 /// Returns true only if `latest` is clearly newer than `installed`.
 /// Compares every numeric part in order ("v1.10" > "v1.9"; numbers in letter
-/// suffixes count too, e.g. "1.0-final2" > "1.0").
+/// suffixes count too, e.g. "1.0-final2" > "1.0"). Trailing descriptor
+/// words after a space/`+` ("v0.30.2 GOLD", "v1.10 + Append Pack") are not
+/// version progression and never make a version "newer" on their own.
 /// Returns false when either version has no numbers, so unknown versions never show as updates.
 pub fn is_newer(latest: &str, installed: &str) -> bool {
-    let a = version_numbers(latest);
-    let b = version_numbers(installed);
-    if a.is_empty() || b.is_empty() {
+    let a = version_chunks(latest);
+    let b = version_chunks(installed);
+    // At least one numeric chunk each side, or the comparison is meaningless.
+    if !a.iter().any(|c| matches!(c, Chunk::Num(_))) || !b.iter().any(|c| matches!(c, Chunk::Num(_)))
+    {
         return false;
     }
-
     for i in 0..a.len().max(b.len()) {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        if x != y {
-            return x > y;
+        let x = a.get(i).cloned().unwrap_or(Chunk::Num(0));
+        let y = b.get(i).cloned().unwrap_or(Chunk::Num(0));
+        match (x, y) {
+            (Chunk::Num(n), Chunk::Num(m)) if n != m => return n > m,
+            (Chunk::Str(s), Chunk::Str(t)) if s != t => return s > t,
+            // A letter suffix ranks above its absence ("1.0a" > "1.0").
+            (Chunk::Str(_), Chunk::Num(0)) => return true,
+            (Chunk::Num(0), Chunk::Str(_)) => return false,
+            _ => {}
         }
     }
     false
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Chunk {
+    Num(u128),
+    Str(String),
+}
+
+/// Splits a version into alternating numeric/letter chunks, ignoring
+/// separators ("v1.0-final2" → [1, 0, "final", 2]). Numerals parse as
+/// saturating u128, so an absurdly long number saturates instead of
+/// being silently dropped (which used to compare as if absent).
+///
+/// *Descriptor words are dropped*: once a space or `+` has appeared after
+/// the version proper, letter chunks are edition/package descriptors,
+/// not version progression — "v0.30.2 GOLD" and "v1.10 + Append Pack"
+/// are the same version as "v0.30.2"/"v1.10" and must not read as
+/// updates (they did when every letter chunk ranked above its absence).
+/// Numeric chunks after a descriptor still count ("1.0 +hotfix2" >
+/// "1.0 +hotfix1"), and hyphen/attached suffixes are unaffected
+/// ("1.0-final2", "1.0b").
+fn version_chunks(version: &str) -> Vec<Chunk> {
+    let mut chunks = Vec::new();
+    let mut seen_any = false;
+    let mut descriptor_zone = false;
+    let mut current = String::new();
+    let mut current_is_digit: Option<bool> = None;
+    // Whether the letter chunk being accumulated is a descriptor word.
+    let mut current_is_descriptor = false;
+    let mut flush = |current: &mut String,
+                     kind: &mut Option<bool>,
+                     descriptor: &mut bool| {
+        if current.is_empty() {
+            return;
+        }
+        if *kind == Some(true) {
+            let mut n: u128 = 0;
+            for c in current.chars() {
+                n = n
+                    .saturating_mul(10)
+                    .saturating_add(c.to_digit(10).unwrap_or(0) as u128);
+            }
+            chunks.push(Chunk::Num(n));
+        } else if !*descriptor {
+            chunks.push(Chunk::Str(current.to_lowercase()));
+        }
+        current.clear();
+        *kind = None;
+        *descriptor = false;
+    };
+    for c in version.chars() {
+        if c.is_ascii_digit() {
+            if current_is_digit == Some(false) {
+                flush(&mut current, &mut current_is_digit, &mut current_is_descriptor);
+            }
+            seen_any = true;
+            current_is_digit = Some(true);
+            current.push(c);
+        } else if c.is_alphabetic() {
+            if current_is_digit == Some(true) {
+                flush(&mut current, &mut current_is_digit, &mut current_is_descriptor);
+            }
+            // A leading "v" is a prefix, not part of the version.
+            if current_is_digit.is_none() && current.is_empty() && !seen_any
+                && (c == 'v' || c == 'V')
+            {
+                continue;
+            }
+            if current_is_digit.is_none() && current.is_empty() {
+                // First letter of a new chunk: descriptor if a space/`+`
+                // already put us past the version proper.
+                current_is_descriptor = descriptor_zone;
+            }
+            seen_any = true;
+            current_is_digit = Some(false);
+            current.push(c);
+        } else {
+            // Separator: `.`/`-`/`_` stay inside the version; whitespace
+            // and `+` open the descriptor zone (see above).
+            if (c.is_whitespace() || c == '+') && seen_any {
+                descriptor_zone = true;
+            }
+            if current_is_digit.is_some() {
+                flush(&mut current, &mut current_is_digit, &mut current_is_descriptor);
+            }
+        }
+    }
+    flush(&mut current, &mut current_is_digit, &mut current_is_descriptor);
+    chunks
 }
 
 /// A version as displayed everywhere: trimmed, with exactly one leading
@@ -866,14 +1374,6 @@ pub fn display_version(version: &str) -> String {
     }
 }
 
-fn version_numbers(version: &str) -> Vec<u64> {
-    static NUMBER: OnceLock<Regex> = OnceLock::new();
-    let re = NUMBER.get_or_init(|| Regex::new(r"\d+").unwrap());
-    re.find_iter(version)
-        .filter_map(|m| m.as_str().parse().ok())
-        .collect()
-}
-
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -890,15 +1390,28 @@ pub fn counted(n: usize, singular: &str, plural: &str) -> String {
 }
 
 pub fn time_ago(timestamp: u64) -> String {
+    // Future timestamps (clock skew, hand-edited files) saturate to
+    // "just now" rather than a negative duration.
     let secs = now_unix().saturating_sub(timestamp);
+    const DAY: u64 = 86_400;
     if secs < 60 {
         "just now".into()
     } else if secs < 3600 {
         format!("{} min ago", secs / 60)
-    } else if secs < 86_400 {
+    } else if secs < DAY {
         format!("{} h ago", secs / 3600)
+    } else if secs < 30 * DAY {
+        format!("{} ago", counted((secs / DAY) as usize, "day", "days"))
+    } else if secs < 365 * DAY {
+        format!(
+            "{} ago",
+            counted((secs / (30 * DAY)) as usize, "month", "months")
+        )
     } else {
-        format!("{} ago", counted((secs / 86_400) as usize, "day", "days"))
+        format!(
+            "{} ago",
+            counted((secs / (365 * DAY)) as usize, "year", "years")
+        )
     }
 }
 
@@ -1027,9 +1540,13 @@ mod tests {
     impl TempWatched {
         fn new(test: &str) -> Self {
             let unique = format!(
-                "z95-test-{test}-{}-{}",
+                "z95-test-{test}-{}-{}-{}",
                 std::process::id(),
-                now_unix()
+                now_unix(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos())
+                    .unwrap_or(0)
             );
             let root = std::env::temp_dir().join(unique).join("watched");
             let game = root.join("Some_Game-v0.5");
@@ -1051,7 +1568,9 @@ mod tests {
 
     impl Drop for TempWatched {
         fn drop(&mut self) {
-            let _ = self.root.parent().map(|d| fs::remove_dir_all(d));
+            if let Some(parent) = self.root.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
         }
     }
 
@@ -1310,5 +1829,193 @@ mod tests {
         let report = library.scan();
         assert!(report.renamed.len() == 1 && report.added == 0, "{report:?}");
         assert!(library.games.iter().any(|g| g.folder == renamed));
+    }
+
+    #[test]
+    fn unreadable_root_keeps_its_games() {
+        // A root that cannot be read (drive asleep, letter changed) must
+        // not look like an empty root: its games keep their metadata.
+        let temp = TempWatched::new("unreadable-root");
+        let mut library = temp.library();
+        assert_eq!(library.games.len(), 1);
+        library.games[0].thread_url = "https://f95zone.to/threads/some.1/".into();
+        library.games[0].set_installed_version("v0.5".into(), true);
+
+        // Point the watched root at a path that does not exist (reading
+        // it fails exactly like a disconnected drive's would).
+        let gone = temp.root.with_file_name("gone-root");
+        library.folders = vec![gone];
+        let report = library.scan();
+        assert_eq!(report.unreachable_roots.len(), 1);
+        assert!(report.removed.is_empty(), "nothing may be removed: {report:?}");
+        assert_eq!(library.games.len(), 1);
+        assert_eq!(
+            library.games[0].thread_url,
+            "https://f95zone.to/threads/some.1/"
+        );
+        assert!(library.games[0].version_confirmed);
+    }
+
+    #[test]
+    fn forgetting_a_game_does_not_evict_same_second_neighbours() {
+        let temp = TempWatched::new("forget-neighbour");
+        // A second game folder created in the same breath (same second).
+        let neighbour = temp.root.join("Neighbour_Game-v1.0");
+        fs::create_dir_all(&neighbour).unwrap();
+        fs::write(neighbour.join("Neighbour.exe"), "").unwrap();
+
+        let mut library = temp.library();
+        assert_eq!(library.games.len(), 2);
+        let victim = library.games.iter().find(|g| g.folder == temp.game).unwrap().id;
+        library.forget_game(victim);
+        assert!(
+            library.ignored_created.is_empty(),
+            "forget must not record a creation-time exile"
+        );
+
+        let report = library.scan();
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert_eq!(library.games.len(), 1, "the neighbour survives");
+        assert_eq!(library.games[0].folder, neighbour);
+        // And the forgotten folder is not re-admitted.
+        assert!(!library.games.iter().any(|g| g.folder == temp.game));
+    }
+
+    #[test]
+    fn game_ids_are_never_reused() {
+        let temp = TempWatched::new("ids");
+        let mut library = temp.library();
+        let first_id = library.games[0].id;
+        library.forget_game(first_id);
+        // A new folder arrives: it must get a fresh id, not the recycled one.
+        let other = temp.root.join("Other_Game-v2.0");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("Other.exe"), "").unwrap();
+        library.scan();
+        assert_eq!(library.games.len(), 1);
+        assert_ne!(library.games[0].id, first_id);
+        assert!(library.games[0].id > first_id);
+    }
+
+    #[test]
+    fn corrupt_library_file_is_quarantined_and_bad_records_tolerated() {
+        let dir = std::env::temp_dir().join(format!(
+            "z95-model-corrupt-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("library.json");
+
+        // Wholly unparseable: quarantined, load yields None (legacy/default).
+        fs::write(&path, "{truncated").unwrap();
+        assert!(Library::load_from_path(&path).is_none());
+        assert!(!path.exists());
+        let quarantined: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+
+        // One malformed record among good ones: only it is dropped.
+        let good = serde_json::to_value(test_game(7, true, false)).unwrap();
+        let mut bad = good.clone();
+        bad.as_object_mut().unwrap().remove("folder");
+        let doc = serde_json::json!({
+            "folders": ["C:/games"],
+            "games": [good, bad],
+        });
+        fs::write(&path, doc.to_string()).unwrap();
+        let library = Library::load_from_path(&path).unwrap();
+        assert_eq!(library.games.len(), 1);
+        assert_eq!(library.games[0].id, 7);
+        assert_eq!(library.schema_version, 1);
+        assert!(library.next_game_id > 7, "counter raised past live ids");
+
+        // Duplicate ids/folders in a hand-edited file are sanitised.
+        let dup = serde_json::json!({
+            "games": [
+                test_game(3, true, false),
+                test_game(3, true, false),
+            ],
+        });
+        // Same folder on both records: second dropped as a duplicate.
+        let lib2 = Library::from_json_value(&dup);
+        let mut lib2 = lib2;
+        lib2.sanitize_loaded();
+        assert_eq!(lib2.games.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_name_parsing_covers_bare_v_and_multi_tags() {
+        // Bare v-prefixed version.
+        let (name, version) = parse_folder_name("Some_Game-v2-pc");
+        assert_eq!(name, "Some Game");
+        assert_eq!(version.as_deref(), Some("v2"));
+        // Multi-tag suffix glued with '-'.
+        let (name, _) = parse_folder_name("Some_Game-v1.0-pc-windows");
+        assert_eq!(name, "Some Game");
+        // A bare number stays part of the title.
+        let (name, version) = parse_folder_name("Game 2");
+        assert_eq!(name, "Game 2");
+        assert_eq!(version, None);
+        // The last v-version wins over an earlier date-like number.
+        let (_, version) = parse_folder_name("Game 2024.05.13 v1.0");
+        assert_eq!(version.as_deref(), Some("v1.0"));
+    }
+
+    #[test]
+    fn version_comparison_handles_letter_suffixes() {
+        assert!(is_newer("1.0b", "1.0a"));
+        assert!(!is_newer("1.0a", "1.0b"));
+        assert!(is_newer("1.0a", "1.0"));
+        assert!(!is_newer("1.0", "1.0a"));
+        assert!(is_newer("v1.0-final2", "v1.0-final1"));
+        // Descriptor words after a space/`+` are editions/packages, not
+        // updates (the reported false positives).
+        assert!(!is_newer("v0.30.2 GOLD", "v0.30.2"));
+        assert!(!is_newer("v0.30.2", "v0.30.2 GOLD"));
+        assert!(!is_newer("v1.10 + Append Pack", "v1.10"));
+        assert!(!is_newer("v1.10", "v1.10 + Append Pack"));
+        // ...but a real numeric bump next to a descriptor still counts.
+        assert!(is_newer("v0.30.3 GOLD", "v0.30.2"));
+        assert!(is_newer("v1.10.1 + Append Pack", "v1.10"));
+        assert!(is_newer("v1.5.1", "v1.4"));
+        // Huge numerals saturate instead of vanishing.
+        assert!(is_newer("99999999999999999999999999.1", "1.0"));
+        // No numerals either side: never newer.
+        assert!(!is_newer("Final", "0.9"));
+        assert!(!is_newer("0.9", "Final"));
+    }
+
+    #[test]
+    fn empty_fingerprint_is_no_observation_not_a_constant() {
+        let temp = TempWatched::new("fp-empty");
+        let bare = temp.root.join("Bare");
+        fs::create_dir_all(&bare).unwrap();
+        fs::write(bare.join("readme.txt"), "hi").unwrap();
+        assert_eq!(
+            folder_fingerprint(&bare),
+            "",
+            "a sentinel-less folder must not hash to a constant baseline"
+        );
+    }
+
+    #[test]
+    fn installer_exe_alone_is_not_a_game_but_rpa_and_launchers_are() {
+        let temp = TempWatched::new("markers2");
+        let case = |name: &str| temp.root.join(name);
+        let file = |dir: &PathBuf, name: &str| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(name), "").unwrap();
+        };
+        file(&case("installer"), "setup.exe");
+        assert!(!looks_like_game(&case("installer")));
+        file(&case("renpy-rpa").join("game"), "archive.rpa");
+        assert!(looks_like_game(&case("renpy-rpa")));
+        file(&case("shell-launcher"), "start.sh");
+        assert!(looks_like_game(&case("shell-launcher")));
     }
 }

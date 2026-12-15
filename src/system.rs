@@ -36,7 +36,7 @@ pub fn apps_use_dark() -> bool {
     RegKey::predef(HKEY_CURRENT_USER)
         .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
         .and_then(|key| key.get_value::<u32, _>("AppsUseLightTheme"))
-        .map_or(false, |value| value == 0)
+        .is_ok_and(|value| value == 0)
 }
 
 #[cfg(not(windows))]

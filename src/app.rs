@@ -143,7 +143,10 @@ pub(crate) enum VerifyKind {
 /// the whole queue.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum QueuedVerify {
-    Thread { id: u64 },
+    /// The thread URL is snapshotted at enqueue time: re-reading the
+    /// game's current URL when the session starts would silently
+    /// retarget it if the user edited the address in between.
+    Thread { id: u64, url: String },
     Search { id: u64, name: String },
 }
 
@@ -216,6 +219,12 @@ pub(crate) struct OnboardingState {
     pub(crate) current: Option<u64>,
     pub(crate) version: String,
     pub(crate) url: String,
+    /// The queue snapshotted when this showing started (see
+    /// `snapshot_queue`): derived live on every frame, a background
+    /// scan adding/removing a game would reset the form buffers
+    /// mid-typing and move the progress denominator. `None` until a
+    /// showing snapshots one (tests may derive live).
+    pub(crate) snapshot: Option<Vec<u64>>,
     /// Demo-mode games (see `DEMO_ONBOARDING_ENV`): when non-empty, the
     /// onboarding page runs over these synthetic games instead of the
     /// library — actions mutate only this list and never persist, so
@@ -262,6 +271,24 @@ pub(crate) struct App {
     /// The summary's update count is scoped to these, so checking one
     /// up-to-date game does not toast about another game's update.
     pub(crate) checked_since_summary: Vec<u64>,
+    /// Identity of the in-flight batch ("Check confirmed" sweep): the game
+    /// ids it was submitted for. Empty = no batch. The batch summary fires
+    /// when every id here has finished (success in
+    /// `checked_since_summary`, failure in `batch_failed`, or resolution
+    /// of a browser escalation in `batch_deferred`) — keyed by this set,
+    /// *not* by the shared `pending` counter, which single checks and
+    /// find-link searches also move (an interleaved find-link used to be
+    /// able to swallow a batch summary entirely).
+    pub(crate) batch_ids: Vec<u64>,
+    /// Batch games whose check escalated to a browser verification: not
+    /// yet finished (the summary must wait for their verify outcome)
+    /// and not yet failed. Resolved by `resolve_deferred_verify`.
+    pub(crate) batch_deferred: Vec<u64>,
+    /// When the window placement last changed on screen and still needs
+    /// persisting (debounced save in `logic`; see `capture_window`).
+    /// Replaces the old save-in-`Drop`, which wrote to the real user
+    /// config even when an `App` was dropped during tests.
+    pub(crate) window_dirty_since: Option<Instant>,
     pub(crate) settings: Settings,
     pub(crate) window: WindowState,
     pub(crate) system_dark: bool,
@@ -340,17 +367,60 @@ impl OnboardingState {
         self.run_id = self.run_id.wrapping_add(1);
         self.answered = 0;
         self.current = None;
+        // The buffers its doc promises reset: a showing after a previous
+        // one must not inherit the last game's typed version/URL.
+        self.version.clear();
+        self.url.clear();
+        self.snapshot = None;
     }
 
-    /// The queue this showing works through (see
-    /// `onboarding_candidates_for`): the demo games in demo mode, else the
-    /// library's.
-    pub(crate) fn queue(&self, library_games: &[Game]) -> Vec<u64> {
-        if self.demo.is_empty() {
+    /// Snapshots the queue for this showing (see `snapshot`): callers that
+    /// open a showing pass the queue derived at that moment.
+    pub(crate) fn snapshot_queue(&mut self, library_games: &[Game]) {
+        let queue = if self.demo.is_empty() {
             onboarding_candidates_for(library_games, self.include_skipped)
         } else {
             onboarding_candidates_for(&self.demo, self.include_skipped)
+        };
+        self.snapshot = Some(queue);
+    }
+
+    /// The queue this showing works through (see
+    /// `onboarding_candidates_for`): the snapshot taken at `start` when
+    /// there is one, else derived live from the demo games in demo mode,
+    /// else the library's.
+    pub(crate) fn queue(&self, library_games: &[Game]) -> Vec<u64> {
+        let source: &[Game] = if self.demo.is_empty() {
+            library_games
+        } else {
+            &self.demo
+        };
+        if let Some(snapshot) = &self.snapshot {
+            // Frozen membership (a scan mid-showing adds/removes nobody),
+            // live progress: games answered since the snapshot drop out.
+            return snapshot
+                .iter()
+                .copied()
+                .filter(|id| {
+                    source.iter().any(|g| {
+                        g.id == *id
+                            && !g.version_confirmed
+                            && (self.include_skipped || !g.onboarding_skipped)
+                    })
+                })
+                .collect();
         }
+        onboarding_candidates_for(source, self.include_skipped)
+    }
+
+    /// Closes this showing, clearing demo games too: demo ids must not
+    /// stay resolvable for the rest of the session (they previously
+    /// shadowed real games whenever demo mode had been entered).
+    pub(crate) fn close(&mut self) {
+        self.open = false;
+        self.demo.clear();
+        self.snapshot = None;
+        self.current = None;
     }
 }
 
@@ -385,14 +455,17 @@ pub(crate) fn demo_onboarding_games() -> Vec<Game> {
         // The thread address is a fictitious F95Zone-shaped placeholder:
         // the demo never fetches or opens it, it only fills the form field
         // and exercises URL validation like a real stored link would.
+        // Ids come from the top of the u64 space: real libraries allocate
+        // small sequential ids, and colliding with them (1, 2, 3) made
+        // demo games shadow / be shadowed by real ones in id lookups.
         demo(
-            1,
+            u64::MAX,
             "Demo Game One",
             "v0.6",
             "https://f95zone.to/threads/demo-game-one.12345/",
         ),
-        demo(2, "Demo Game Two", "", ""),
-        demo(3, "Demo Game Three", "1.2.3", ""),
+        demo(u64::MAX - 1, "Demo Game Two", "", ""),
+        demo(u64::MAX - 2, "Demo Game Three", "1.2.3", ""),
     ]
 }
 
@@ -411,6 +484,48 @@ fn mode_for(theme: ThemeChoice, system_dark: bool) -> Mode {
 }
 
 impl App {
+    /// Test construction: the full state with no config/env/folder access
+    /// (unlike `new`, which loads the real user config and scans real
+    /// folders). Dropping the result is safe — nothing writes on drop.
+    #[cfg(test)]
+    pub(crate) fn test_app(library: Library) -> Self {
+        Self {
+            library,
+            skipped_folders: Vec::new(),
+            worker: Worker::spawn(theme::test_context(Mode::Dark)),
+            pending: 0,
+            batch_failed: 0,
+            checked_since_summary: Vec::new(),
+            batch_ids: Vec::new(),
+            batch_deferred: Vec::new(),
+            window_dirty_since: None,
+            settings: Settings::default(),
+            window: WindowState::default(),
+            system_dark: true,
+            mode: Mode::Dark,
+            accent: None,
+            system_checked: None,
+            folders_checked: None,
+            applied: None,
+            clear: [0.0; 4],
+            row_hover: None,
+            onboarding: OnboardingState::default(),
+            licenses: LicensesState::default(),
+            settings_open: false,
+            selected_folder: None,
+            selected: None,
+            edit: EditBuffers::default(),
+            search: String::new(),
+            toast: None,
+            updates_collapsed: false,
+            webview2_available: false,
+            embedded_views: None,
+            verify: None,
+            verify_queue: Default::default(),
+            auto_verify_suppressed: false,
+        }
+    }
+
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
         theme::install_fonts(&cc.egui_ctx);
@@ -430,6 +545,9 @@ impl App {
             pending: 0,
             batch_failed: 0,
             checked_since_summary: Vec::new(),
+            batch_ids: Vec::new(),
+            batch_deferred: Vec::new(),
+            window_dirty_since: None,
             settings,
             window: WindowState::load(),
             system_dark,
@@ -461,15 +579,22 @@ impl App {
         // `DEMO_ONBOARDING_ENV`): demo modes show on startup instead of the
         // real onboarding question, and the onboarding demo wins over the
         // verification demo if both are set (it is full-screen).
-        let demo_onboarding = std::env::var_os(DEMO_ONBOARDING_ENV).is_some();
-        let demo_verify = std::env::var_os(DEMO_VERIFY_ENV).is_some();
+        // Demo modes are developer inspection aids only: in release
+        // builds these env vars are inert (a shared-profile env var must
+        // not navigate the real browser profile to a real thread, or
+        // open a fake onboarding over real games, on a shipped binary).
+        let demo_onboarding =
+            cfg!(debug_assertions) && std::env::var_os(DEMO_ONBOARDING_ENV).is_some();
+        let demo_verify = cfg!(debug_assertions) && std::env::var_os(DEMO_VERIFY_ENV).is_some();
         if demo_onboarding {
             app.onboarding.demo = demo_onboarding_games();
             app.onboarding.open = true;
+            app.onboarding.snapshot_queue(&app.library.games.clone());
         } else if !onboarding_candidates(&app.library.games).is_empty() && !demo_verify {
             // Ask once about every game whose version was never confirmed
             // or skipped.
             app.onboarding.open = true;
+            app.onboarding.snapshot_queue(&app.library.games.clone());
         }
         if demo_verify && !demo_onboarding {
             app.start_demo_verify();
@@ -498,7 +623,7 @@ impl App {
 
         let due = self
             .system_checked
-            .map_or(true, |t| t.elapsed() >= SYSTEM_POLL);
+            .is_none_or(|t| t.elapsed() >= SYSTEM_POLL);
         if due {
             self.system_checked = Some(Instant::now());
             self.accent = system::accent_color();
@@ -531,17 +656,44 @@ impl App {
             )
         });
 
+        let previous = self.window;
         self.window.maximized = maximized;
-        if maximized || minimized {
+        if !maximized && !minimized {
+            if let Some(rect) = inner {
+                self.window.width = rect.width();
+                self.window.height = rect.height();
+            }
+            if let Some(rect) = outer {
+                self.window.x = Some(rect.min.x);
+                self.window.y = Some(rect.min.y);
+            }
+        }
+        // Persist placement from here (debounced in `logic`), not from
+        // `Drop`: IO in Drop meant merely dropping an `App` in a test
+        // wrote window state to the developer's real config, which tests
+        // dodged with `mem::forget`. Mark dirty on any real change; the
+        // debounced flush also covers a close requested right after.
+        let changed = self.window.x != previous.x
+            || self.window.y != previous.y
+            || self.window.width != previous.width
+            || self.window.height != previous.height
+            || self.window.maximized != previous.maximized;
+        if changed && self.window_dirty_since.is_none() {
+            self.window_dirty_since = Some(Instant::now());
+        }
+    }
+
+    /// Flushes a debounced window-placement save (see `capture_window`):
+    /// after the placement has been stable for a moment, or immediately
+    /// when a close is requested.
+    fn flush_window_save(&mut self, ctx: &egui::Context) {
+        let Some(dirty_since) = self.window_dirty_since else {
             return;
-        }
-        if let Some(rect) = inner {
-            self.window.width = rect.width();
-            self.window.height = rect.height();
-        }
-        if let Some(rect) = outer {
-            self.window.x = Some(rect.min.x);
-            self.window.y = Some(rect.min.y);
+        };
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing || dirty_since.elapsed() >= Duration::from_millis(750) {
+            let _ = self.window.save();
+            self.window_dirty_since = None;
         }
     }
 
@@ -571,6 +723,24 @@ impl App {
     }
 
     pub(crate) fn notify_toast(&mut self, severity: Severity, message: impl Into<String>) {
+        // A live error toast is never overwritten by a lesser-severity
+        // notification in the same breath: save failures used to vanish
+        // instantly, replaced by the success/summary toast queued right
+        // behind them (call ordering differed per path). Equal-or-higher
+        // severity still replaces, so a fresh error always surfaces.
+        fn rank(severity: Severity) -> u8 {
+            match severity {
+                Severity::Error => 3,
+                Severity::Warning => 2,
+                Severity::Success | Severity::Info => 1,
+            }
+        }
+        if let Some(existing) = &self.toast
+            && existing.expires > Instant::now()
+            && rank(severity) < rank(existing.severity)
+        {
+            return;
+        }
         self.toast = Some(ToastState {
             severity,
             message: message.into(),
@@ -600,11 +770,10 @@ impl App {
         self.skipped_folders = self.library.skipped_folders();
 
         // A game that was just removed (its folder no longer exists) can't stay selected.
-        if let Some(id) = self.selected {
-            if !self.library.games.iter().any(|g| g.id == id) {
+        if let Some(id) = self.selected
+            && !self.library.games.iter().any(|g| g.id == id) {
                 self.selected = None;
             }
-        }
 
         if report.changed() {
             let mut parts: Vec<String> = report
@@ -724,11 +893,29 @@ impl App {
     /// request and count it pending. Callers validate first and set their
     /// busy flag (`busy` / `finding_link`) and clear `error` on the game —
     /// that needs the borrow they already hold, so it stays with them.
-    /// Always returns true (the request was queued); callers return it.
+    /// Returns false (and does *not* count pending) when the worker is
+    /// gone: the caller must then roll its busy flag back and report the
+    /// failure on the game, or the game would show "Checking…" forever
+    /// waiting for a response that can never come.
     fn submit_check(&mut self, kind: CheckKind) -> bool {
-        self.worker.submit(CheckRequest { kind });
-        self.pending += 1;
-        true
+        match self.worker.submit(CheckRequest { kind }) {
+            Ok(()) => {
+                self.pending += 1;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Rolls back a game's in-flight flags after a failed worker submit
+    /// and records why on the game itself.
+    fn fail_submit(&mut self, id: u64) {
+        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+            game.busy = false;
+            game.finding_link = false;
+            game.pending_search_name = None;
+            game.error = Some("the background worker is no longer running — restart Z95 to check again".into());
+        }
     }
 
     /// Validates that a thread check may be sent for `id` and, when it may,
@@ -772,7 +959,11 @@ impl App {
         // The user initiated this themselves: any earlier cancel's
         // suppression of automatic browser sessions no longer applies.
         self.auto_verify_suppressed = false;
-        self.submit_check(CheckKind::Thread { id, url })
+        let sent = self.submit_check(CheckKind::Thread { id, url });
+        if !sent {
+            self.fail_submit(id);
+        }
+        sent
     }
 
     /// Opens the verification browser on a game's thread page (see
@@ -874,17 +1065,8 @@ impl App {
         }
         while let Some(request) = self.verify_queue.pop_front() {
             match &request {
-                QueuedVerify::Thread { id } => {
-                    let Some(url) = self
-                        .library
-                        .games
-                        .iter()
-                        .find(|g| g.id == *id)
-                        .map(|g| g.thread_url.clone())
-                    else {
-                        continue;
-                    };
-                    self.start_verify_url(*id, &url);
+                QueuedVerify::Thread { id, url } => {
+                    self.start_verify_url(*id, url);
                 }
                 QueuedVerify::Search { id, name } => self.start_search_verify(*id, name),
             }
@@ -901,6 +1083,12 @@ impl App {
     /// link — the states their `poll_verify` outcomes clear. Reports
     /// creation failure by toast.
     fn begin_verify(&mut self, id: u64, url: String, kind: VerifyKind) {
+        // A verification session takes over the central page: close
+        // Settings so the session — hidden-first included — can never be
+        // stranded invisibly behind it with its Cancel button
+        // unreachable. (Onboarding is *covered*, not closed: the shell
+        // already resumes it after the session, see `ui::shell`.)
+        self.settings_open = false;
         let Some(parent) = self.embedded_views.as_ref() else {
             self.notify(
                 Severity::Error,
@@ -960,13 +1148,29 @@ impl App {
     /// next initiates a check or search (see `auto_verify_suppressed`) —
     /// a cancel means "stop opening the browser", not "skip this one".
     pub(crate) fn cancel_verify(&mut self) {
+        // Cancelling drops every queued session: resolve any deferred
+        // batch games among them (and the active session's game) as
+        // failed, or the batch summary would wait on them forever.
+        let queued: Vec<u64> = self
+            .verify_queue
+            .iter()
+            .filter_map(|q| match q {
+                QueuedVerify::Thread { id, .. } => Some(*id),
+                QueuedVerify::Search { .. } => None,
+            })
+            .collect();
         self.verify_queue.clear();
         self.auto_verify_suppressed = true;
-        if let Some(session) = self.verify.take()
-            && let Some(game) = self.library.games.iter_mut().find(|g| g.id == session.game_id)
-        {
-            game.busy = false;
-            game.finding_link = false;
+        let mut to_resolve = queued;
+        if let Some(session) = self.verify.take() {
+            to_resolve.push(session.game_id);
+            if let Some(game) = self.library.games.iter_mut().find(|g| g.id == session.game_id) {
+                game.busy = false;
+                game.finding_link = false;
+            }
+        }
+        for id in to_resolve {
+            self.resolve_deferred_verify(id, false);
         }
     }
 
@@ -977,7 +1181,13 @@ impl App {
             game.finding_link = false;
             game.error = Some(message.clone());
         }
-        self.notify(Severity::Error, message);
+        // A deferred batch game resolves as failed here; when it was the
+        // last outstanding id the batch summary speaks for the whole run,
+        // so this failure's own toast would only overwrite it.
+        let was_deferred = self.resolve_deferred_verify(id, false);
+        if !was_deferred {
+            self.notify(Severity::Error, message);
+        }
     }
 
     /// Applies a verified thread page to its game, mirroring how
@@ -1007,6 +1217,12 @@ impl App {
                 }
             }
             self.persist();
+        }
+        // A deferred batch game resolves through the batch summary (which
+        // may fire here); its single-game toast would only overwrite it.
+        let was_deferred = self.resolve_deferred_verify(id, !missing);
+        if was_deferred {
+            return;
         }
         if missing {
             self.notify(
@@ -1054,11 +1270,13 @@ impl App {
             game.busy = false;
             game.finding_link = true;
         }
-        self.submit_check(CheckKind::VerifyCandidates {
+        if !self.submit_check(CheckKind::VerifyCandidates {
             id,
             name: name.to_string(),
             candidates,
-        });
+        }) {
+            self.fail_submit(id);
+        }
     }
 
     /// Drives an in-flight verification: pulls any page HTML the browser
@@ -1127,8 +1345,19 @@ impl App {
                      check) — try again later, or enter the thread URL manually."
                 }
             };
+            let queued: Vec<u64> = self
+                .verify_queue
+                .iter()
+                .filter_map(|q| match q {
+                    QueuedVerify::Thread { id, .. } => Some(*id),
+                    QueuedVerify::Search { .. } => None,
+                })
+                .collect();
             self.verify_queue.clear();
             self.auto_verify_suppressed = true;
+            for queued_id in queued {
+                self.resolve_deferred_verify(queued_id, false);
+            }
             self.fail_verify(session.game_id, message.into());
             return;
         }
@@ -1213,10 +1442,14 @@ impl App {
             game.error = None;
         }
         self.auto_verify_suppressed = false;
-        self.submit_check(CheckKind::FindThread {
+        let sent = self.submit_check(CheckKind::FindThread {
             id,
             name: name.to_string(),
-        })
+        });
+        if !sent {
+            self.fail_submit(id);
+        }
+        sent
     }
 
     /// Accepts a suggested thread link for `id`: takes the pending
@@ -1302,10 +1535,36 @@ impl App {
             .collect();
         let count = threads.len();
         if !threads.is_empty() {
+            let ids: Vec<u64> = threads.iter().map(|(id, _)| *id).collect();
             self.auto_verify_suppressed = false;
-            self.pending += threads.len();
-            self.worker
-                .submit(CheckRequest { kind: CheckKind::Threads { threads } });
+            match self
+                .worker
+                .submit(CheckRequest { kind: CheckKind::Threads { threads } })
+            {
+                Ok(()) => {
+                    self.pending += count;
+                    // The batch's identity: its summary fires when exactly
+                    // these ids have finished (see `maybe_fire_batch_summary`).
+                    // A second sweep while one is in flight merges rather
+                    // than replacing (its games are busy, hence excluded).
+                    if self.batch_ids.is_empty() {
+                        self.batch_deferred.clear();
+                        self.checked_since_summary.clear();
+                        self.batch_failed = 0;
+                    }
+                    let fresh: Vec<u64> = ids
+                        .into_iter()
+                        .filter(|id| !self.batch_ids.contains(id))
+                        .collect();
+                    self.batch_ids.extend(fresh);
+                }
+                Err(_) => {
+                    for id in ids {
+                        self.fail_submit(id);
+                    }
+                    return 0;
+                }
+            }
         }
         count
     }
@@ -1354,10 +1613,23 @@ impl App {
         let name = self.edit.name.trim().to_string();
         let version = self.edit.version.trim().to_string();
 
-        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
-            if !name.is_empty() {
-                game.name = name;
+        if name.is_empty() {
+            // An empty name is a form error, not a silent no-op with a
+            // success toast: refuse the save and say so on the game.
+            let message = "Give the game a name first";
+            if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+                game.error = Some(message.into());
             }
+            self.notify(Severity::Error, message);
+            return false;
+        }
+
+        let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+            // Forgotten/unknown id: no phantom "Changes saved".
+            return false;
+        };
+        {
+            game.name = name;
             if url != game.thread_url {
                 // The newly saved address supersedes any error about the
                 // old one (a failed check against it, or the invalid-URL
@@ -1377,6 +1649,17 @@ impl App {
             game.set_installed_version(version, confirmed);
         }
 
+        // Re-sync the buffers from the saved game: normalisation (a
+        // scheme-less typed URL, trimming) must not leave Save looking
+        // permanently enabled over text that is already stored.
+        if self.selected == Some(id)
+            && let Some(game) = self.library.games.iter().find(|g| g.id == id)
+        {
+            self.edit.name = game.name.clone();
+            self.edit.url = game.thread_url.clone();
+            self.edit.version = game.installed_version.clone();
+        }
+
         self.notify(Severity::Success, "Changes saved");
         self.persist();
         true
@@ -1390,9 +1673,10 @@ impl App {
             return;
         }
 
-        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
-            game.set_installed_version(version, true);
-        }
+        let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+            return;
+        };
+        game.set_installed_version(version, true);
 
         self.notify(Severity::Success, "Installed version confirmed");
         self.persist();
@@ -1502,7 +1786,13 @@ impl App {
             DetailAction::ConfirmUpdatedVersion => self.confirm_updated_version(id),
             DetailAction::DismissUpdatedVersion => self.dismiss_updated_version(id),
             DetailAction::Check => {
-                self.check_game(id);
+                // Check the address *as typed* in the field above the
+                // button: flushing first validates/saves it (or refuses
+                // with the usual error), so a just-typed new thread is
+                // checked — not silently the previously saved one.
+                if self.save_edit(id) {
+                    self.check_game(id);
+                }
             }
             DetailAction::ConfirmLink => {
                 if self.save_edit(id) {
@@ -1544,12 +1834,121 @@ impl App {
     /// completes on its own. (Cancelling a session suppresses this until
     /// the user next initiates a check/search; see
     /// `auto_verify_suppressed`.)
+    /// Fires the batch summary when the current batch (see `batch_ids`)
+    /// has fully finished: every submitted id accounted for as a success
+    /// (`checked_since_summary`), a failure (`batch_failed`), and no
+    /// browser escalation still deferred. Keyed by the batch id set, so
+    /// interleaved single checks / find-link searches (which share the
+    /// `pending` counter) can neither fire it early nor swallow it, and
+    /// a 1-success/1-error batch still gets its summary (the gate is the
+    /// batch size, not the success count).
+    fn maybe_fire_batch_summary(&mut self) {
+        if self.batch_ids.is_empty() || !self.batch_deferred.is_empty() {
+            return;
+        }
+        let finished = self.checked_since_summary.len() + self.batch_failed;
+        if finished < self.batch_ids.len() {
+            return;
+        }
+        let expected = self.batch_ids.len();
+        let mut checked = std::mem::take(&mut self.checked_since_summary);
+        checked.sort_unstable();
+        checked.dedup();
+        let updates = self
+            .library
+            .games
+            .iter()
+            .filter(|g| g.has_update() && checked.contains(&g.id))
+            .count();
+        let failed = self.batch_failed;
+        self.batch_ids.clear();
+        self.batch_failed = 0;
+        // A single-game batch reports on its own game (row status,
+        // details-pane error) — a batch toast would merely duplicate it.
+        if expected > 1 {
+            if failed > 0 {
+                self.notify_toast(
+                    Severity::Warning,
+                    format!("{} could not be checked", counted(failed, "game", "games")),
+                );
+            } else if updates > 0 {
+                self.notify_toast(
+                    Severity::Info,
+                    format!(
+                        "{} {} updates available",
+                        counted(updates, "game", "games"),
+                        if updates == 1 { "has" } else { "have" }
+                    ),
+                );
+            } else {
+                self.notify_toast(Severity::Success, "All checked games are up to date");
+            }
+        }
+    }
+
+    /// Resolves one deferred (browser-escalated) batch game: success adds
+    /// it to the checked set, failure counts it failed; then the batch
+    /// summary fires if it was the last outstanding id. Returns whether
+    /// the id was deferred (callers use it to avoid double-reporting).
+    fn resolve_deferred_verify(&mut self, id: u64, success: bool) -> bool {
+        let Some(pos) = self.batch_deferred.iter().position(|&deferred| deferred == id) else {
+            return false;
+        };
+        self.batch_deferred.remove(pos);
+        if success {
+            if !self.checked_since_summary.contains(&id) {
+                self.checked_since_summary.push(id);
+            }
+        } else {
+            self.batch_failed += 1;
+        }
+        self.maybe_fire_batch_summary();
+        true
+    }
+
+    /// The worker thread is gone (see `WorkerPoll::Dead`): nothing queued
+    /// will ever answer, so clear every in-flight flag instead of leaving
+    /// games on "Checking…" forever, and abandon the batch accumulators
+    /// (the toast below is the summary for this run).
+    fn handle_worker_dead(&mut self) {
+        if self.pending == 0 && self.batch_ids.is_empty() {
+            return;
+        }
+        for game in &mut self.library.games {
+            if game.busy || game.finding_link {
+                game.busy = false;
+                game.finding_link = false;
+                game.pending_search_name = None;
+                game.error = Some(
+                    "the background worker stopped — restart Z95 to check again".into(),
+                );
+            }
+        }
+        self.pending = 0;
+        self.batch_ids.clear();
+        self.batch_deferred.clear();
+        self.checked_since_summary.clear();
+        self.batch_failed = 0;
+        self.notify(
+            Severity::Error,
+            "Background checks stopped unexpectedly — restart Z95 to try again",
+        );
+    }
+
     fn poll_results(&mut self) {
         let mut thread_finished = 0;
         let mut found_count = 0;
         let mut escalations: Vec<QueuedVerify> = Vec::new();
 
-        while let Some(resp) = self.worker.try_recv() {
+        loop {
+            let resp = match self.worker.try_recv() {
+                crate::worker::WorkerPoll::Response(resp) => resp,
+                crate::worker::WorkerPoll::Empty => break,
+                crate::worker::WorkerPoll::Dead => {
+                    self.handle_worker_dead();
+                    break;
+                }
+            };
             self.pending = self.pending.saturating_sub(1);
             let id = resp.id;
 
@@ -1564,7 +1963,9 @@ impl App {
             match resp.result {
                 Ok(CheckOutcome::Thread(info)) => {
                     thread_finished += 1;
-                    self.checked_since_summary.push(id);
+                    if self.batch_ids.contains(&id) {
+                        self.checked_since_summary.push(id);
+                    }
                     // A checker-only result carries no title (the thread page
                     // was not fetched); keep the last seen one rather than
                     // erasing it.
@@ -1579,7 +1980,9 @@ impl App {
                         }
                         None => {
                             game.error = Some("No version found in the thread title".into());
-                            self.batch_failed += 1;
+                            if self.batch_ids.contains(&id) {
+                                self.batch_failed += 1;
+                            }
                         }
                     }
                 }
@@ -1604,13 +2007,27 @@ impl App {
                             name: search_name.unwrap_or_else(|| game.name.clone()),
                         });
                     } else if !was_finding && f95::is_page_blocked_error(&e) {
-                        escalations.push(QueuedVerify::Thread { id });
+                        escalations.push(QueuedVerify::Thread {
+                            id,
+                            url: game.thread_url.clone(),
+                        });
                     }
                     game.error = Some(e);
                     // A failed link search is reported on the game itself; only
                     // failed thread checks count towards the batch summary.
-                    if !was_finding {
-                        self.batch_failed += 1;
+                    // A batch game escalating to the browser is *deferred*,
+                    // not failed yet: its verify outcome resolves it (see
+                    // `resolve_deferred_verify`), so the summary cannot fire
+                    // before the retry it is about to start.
+                    if !was_finding && self.batch_ids.contains(&id) {
+                        let escalated = escalations.iter().any(|q| matches!(q, QueuedVerify::Thread { id: qid, .. } if *qid == id));
+                        if escalated {
+                            if !self.batch_deferred.contains(&id) {
+                                self.batch_deferred.push(id);
+                            }
+                        } else {
+                            self.batch_failed += 1;
+                        }
                     }
                 }
             }
@@ -1622,11 +2039,10 @@ impl App {
 
         if thread_finished == 0 && found_count == 0 {
             // Responses for games since forgotten (or only find-link failures,
-            // already shown on the game) need no save or summary.
-            if self.pending == 0 {
-                self.batch_failed = 0;
-                self.checked_since_summary.clear();
-            }
+            // already shown on the game) need no save. A batch finishing on
+            // failures alone is still summarized (keyed by `batch_ids`, not
+            // by this frame's successes).
+            self.maybe_fire_batch_summary();
             return;
         }
         self.persist();
@@ -1643,45 +2059,10 @@ impl App {
             );
         }
 
-        if thread_finished > 0 && self.pending == 0 {
-            // Updates among the games checked in this batch only — not the
-            // whole library, whose other games' updates are not what this
-            // run of checking just found.
-            let mut checked = std::mem::take(&mut self.checked_since_summary);
-            checked.sort_unstable();
-            checked.dedup();
-            let updates = self
-                .library
-                .games
-                .iter()
-                .filter(|g| g.has_update() && checked.contains(&g.id))
-                .count();
-            // A single finished check reports on its own game (row status,
-            // details-pane error) — a batch-style summary toast for it
-            // would merely duplicate that. Summaries are for multi-game
-            // runs (see the notification policy on `notify`).
-            if checked.len() > 1 {
-                if self.batch_failed > 0 {
-                    let failed = self.batch_failed;
-                    self.notify_toast(
-                        Severity::Warning,
-                        format!("{} could not be checked", counted(failed, "game", "games")),
-                    );
-                } else if updates > 0 {
-                    self.notify_toast(
-                        Severity::Info,
-                        format!(
-                            "{} {} updates available",
-                            counted(updates, "game", "games"),
-                            if updates == 1 { "has" } else { "have" }
-                        ),
-                    );
-                } else {
-                    self.notify_toast(Severity::Success, "All checked games are up to date");
-                }
-            }
-            self.batch_failed = 0;
-        }
+        // Batch summary: fires exactly when the batch id set is fully
+        // accounted for (see `maybe_fire_batch_summary`), regardless of
+        // what else is pending.
+        self.maybe_fire_batch_summary();
     }
 
     /// The game the onboarding form acts on: in demo mode the synthetic
@@ -1700,6 +2081,17 @@ impl App {
     /// call this: unanswered games stay candidates and are picked up again at
     /// next launch, exactly like choosing "Not now".)
     pub(crate) fn skip_remaining_onboarding(&mut self) {
+        // Demo mode: mutate only the demo games, never the real library.
+        if !self.onboarding.demo.is_empty() {
+            let remaining = self.onboarding.queue(&self.library.games);
+            for game in &mut self.onboarding.demo {
+                if remaining.contains(&game.id) {
+                    game.onboarding_skipped = true;
+                    game.error = None;
+                }
+            }
+            return;
+        }
         // The current showing's queue: a "handle all unconfirmed" showing
         // skips its previously-skipped games too (they stay skipped).
         let remaining = self.onboarding.queue(&self.library.games);
@@ -1709,23 +2101,21 @@ impl App {
         for game in &mut self.library.games {
             if remaining.contains(&game.id) {
                 game.onboarding_skipped = true;
+                // A validation error from a half-filled form is not a
+                // fetch failure: a skipped game shows as paused, not error.
+                game.error = None;
             }
         }
         self.persist();
     }
 }
 
-impl Drop for App {
-    fn drop(&mut self) {
-        // Deliberately no onboarding handling here: games still unconfirmed and
-        // unskipped when the app closes simply remain candidates, so the next
-        // launch picks onboarding up where this one left off — identical to
-        // choosing "Not now" on the page. Only explicit Confirm/Skip (per game
-        // or "Skip all") ever changes that persisted state.
-        // Settings are saved when they change. The window placement is saved on exit.
-        let _ = self.window.save();
-    }
-}
+// No `Drop` impl: window placement is saved debounced from `logic`
+// (see `capture_window`/`flush_window_save`), never as a side effect of
+// dropping state — a dropped `App` (e.g. in a test) must not write to
+// the real user config. Deliberately no onboarding handling on close
+// either: games still unconfirmed/unskipped simply remain candidates
+// for the next launch, exactly like choosing "Not now".
 
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -1741,9 +2131,18 @@ impl eframe::App for App {
         self.poll_results();
         self.poll_verify(ctx);
         self.capture_window(ctx);
+        self.flush_window_save(ctx);
+
+        // Minimised: idle quietly — no folder scans (they block on dead
+        // roots), no registry polls, and a slow wake cadence instead of
+        // the 2s loop below. Restoring the window re-runs everything.
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            ctx.request_repaint_after(Duration::from_secs(10));
+            return;
+        }
 
         // Renames, new folders and removals are picked up while the app is open.
-        if self.folders_checked.map_or(true, |t| t.elapsed() >= FOLDER_CHECK) {
+        if self.folders_checked.is_none_or(|t| t.elapsed() >= FOLDER_CHECK) {
             self.folders_checked = Some(Instant::now());
             self.sync_folders();
         }
@@ -1815,6 +2214,8 @@ mod tests {
     use crate::model::test_game as game;
 
     use super::{
+        CHALLENGE_SHOW_DELAY,
+        HIDDEN_SHOW_MAX,
         TOAST_DURATION,
         ToastState,
         App,
@@ -1878,7 +2279,8 @@ mod tests {
         // Demo mode overrides the library queue either way.
         state.demo = demo_onboarding_games();
         state.start(true);
-        assert_eq!(state.queue(&games), vec![1, 2, 3]);
+        let demo_ids: Vec<u64> = state.demo.iter().map(|g| g.id).collect();
+        assert_eq!(state.queue(&games), demo_ids);
     }
 
     #[test]
@@ -1902,7 +2304,15 @@ mod tests {
         // The demo list must drive the page like real candidates: all
         // unconfirmed and unskipped, in the shapes the form must handle.
         let games = demo_onboarding_games();
-        assert_eq!(onboarding_candidates(&games), vec![1, 2, 3]);
+        // All demo games are candidates, and their ids are disjoint from
+        // the small sequential ids real libraries allocate (so demo games
+        // can never shadow a real game in id lookups).
+        let demo_ids: Vec<u64> = games.iter().map(|g| g.id).collect();
+        assert_eq!(onboarding_candidates(&games), demo_ids);
+        assert!(
+            demo_ids.iter().all(|&id| id > 1_000_000),
+            "demo ids must stay clear of real library ids: {demo_ids:?}"
+        );
         assert_eq!(games[0].installed_version, "v0.6");
         assert!(!games[0].thread_url.is_empty());
         assert!(games[1].installed_version.is_empty());
@@ -1921,23 +2331,25 @@ mod tests {
         let challenge_since = Some(started);
 
         assert!(!session_should_show(started, challenge_since, started));
+        // Boundaries derive from the constants, not copies of their values:
+        // retuning a constant must not break a correct implementation.
         assert!(!session_should_show(
             started,
             challenge_since,
-            started + Duration::from_secs(5)
+            started + CHALLENGE_SHOW_DELAY - Duration::from_secs(1)
         ));
         assert!(
-            session_should_show(started, challenge_since, started + Duration::from_secs(6)),
+            session_should_show(started, challenge_since, started + CHALLENGE_SHOW_DELAY),
             "continuous challenge for the grace period shows"
         );
         assert!(
-            session_should_show(started, None, started + Duration::from_secs(12)),
+            session_should_show(started, None, started + HIDDEN_SHOW_MAX),
             "no probe classification at all still shows at the hidden cap"
         );
         assert!(!session_should_show(
             started,
             None,
-            started + Duration::from_secs(11)
+            started + HIDDEN_SHOW_MAX - Duration::from_secs(1)
         ));
     }
 
@@ -1947,9 +2359,9 @@ mod tests {
         let toast = ToastState {
             severity: Severity::Info,
             message: String::new(),
-            expires: now + Duration::from_millis(2500),
+            expires: now + TOAST_DURATION / 2,
         };
-        // Half the (5s) lifetime left at `now`, nothing left at expiry.
+        // Half the lifetime left at `now`, nothing left at expiry.
         assert!((toast.remaining_fraction(now) - 0.5).abs() < 0.02);
         assert_eq!(toast.remaining_fraction(now + TOAST_DURATION), 0.0);
     }
@@ -1971,6 +2383,9 @@ mod tests {
             pending: 0,
             batch_failed: 0,
             checked_since_summary: Vec::new(),
+            batch_ids: Vec::new(),
+            batch_deferred: Vec::new(),
+            window_dirty_since: None,
             settings: Default::default(),
             window: Default::default(),
             system_dark: true,
@@ -2027,9 +2442,9 @@ mod tests {
             app.toast.as_ref().map(|toast| &toast.message)
         );
 
-        // `Drop` for App saves the window placement to the real user config
-        // dir; a test must not do that.
-        std::mem::forget(app);
+        // Dropping the app is safe now: window placement is saved from
+        // `logic`, not `Drop`, so nothing writes to the real user config.
+        drop(app);
     }
 
     #[test]
@@ -2050,6 +2465,9 @@ mod tests {
             pending: 0,
             batch_failed: 0,
             checked_since_summary: Vec::new(),
+            batch_ids: Vec::new(),
+            batch_deferred: Vec::new(),
+            window_dirty_since: None,
             settings: Default::default(),
             window: Default::default(),
             system_dark: true,
@@ -2133,7 +2551,7 @@ mod tests {
             app.toast.as_ref().map(|toast| &toast.message)
         );
 
-        std::mem::forget(app);
+        drop(app);
     }
 
     #[test]
@@ -2156,6 +2574,9 @@ mod tests {
             pending: 0,
             batch_failed: 0,
             checked_since_summary: Vec::new(),
+            batch_ids: Vec::new(),
+            batch_deferred: Vec::new(),
+            window_dirty_since: None,
             settings: Default::default(),
             window: Default::default(),
             system_dark: true,
@@ -2205,7 +2626,7 @@ mod tests {
             app.library.games[0].error
         );
 
-        std::mem::forget(app);
+        drop(app);
     }
 
     #[test]
@@ -2227,6 +2648,9 @@ mod tests {
             pending: 0,
             batch_failed: 0,
             checked_since_summary: Vec::new(),
+            batch_ids: Vec::new(),
+            batch_deferred: Vec::new(),
+            window_dirty_since: None,
             settings: Default::default(),
             window: Default::default(),
             system_dark: true,
@@ -2253,8 +2677,8 @@ mod tests {
             auto_verify_suppressed: false,
         };
 
-        app.enqueue_verify(QueuedVerify::Thread { id: 1 });
-        app.enqueue_verify(QueuedVerify::Thread { id: 1 });
+        app.enqueue_verify(QueuedVerify::Thread { id: 1, url: String::new() });
+        app.enqueue_verify(QueuedVerify::Thread { id: 1, url: String::new() });
         app.enqueue_verify(QueuedVerify::Search {
             id: 1,
             name: "game1".into(),
@@ -2267,17 +2691,92 @@ mod tests {
         assert!(app.verify.is_none());
         assert!(app.verify_queue.is_empty());
 
-        app.enqueue_verify(QueuedVerify::Thread { id: 1 });
+        app.enqueue_verify(QueuedVerify::Thread { id: 1, url: String::new() });
         assert_eq!(app.verify_queue.len(), 1);
         app.cancel_verify();
         assert!(app.verify_queue.is_empty());
         assert!(app.auto_verify_suppressed);
-        app.enqueue_verify(QueuedVerify::Thread { id: 1 });
+        app.enqueue_verify(QueuedVerify::Thread { id: 1, url: String::new() });
         assert!(
             app.verify_queue.is_empty(),
             "suppressed: nothing queues until the user next initiates a check/search"
         );
 
-        std::mem::forget(app);
+        drop(app);
+    }
+
+    #[test]
+    fn batch_summary_counts_successes_and_failures_against_the_batch_set() {
+        // Regression: the gate used to be "successes > 1", so a 2-game
+        // batch with 1 success + 1 error produced no summary at all.
+        let mut app = App::test_app(crate::model::Library {
+            games: vec![game(1, true, false), game(2, true, false)],
+            ..Default::default()
+        });
+        app.batch_ids = vec![1, 2];
+        app.checked_since_summary = vec![1];
+        app.batch_failed = 1;
+        app.maybe_fire_batch_summary();
+        assert!(app.batch_ids.is_empty(), "batch consumed");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.message.contains("1 game could not be checked")),
+            "{:?}",
+            app.toast.as_ref().map(|t| &t.message)
+        );
+        drop(app);
+    }
+
+    #[test]
+    fn batch_summary_waits_for_deferred_verify_outcomes() {
+        // An escalated batch game must hold the summary until its browser
+        // outcome lands — firing at pending==0 used to report the batch
+        // before the retry even started.
+        let mut app = App::test_app(crate::model::Library {
+            games: vec![game(1, true, false), game(2, true, false)],
+            ..Default::default()
+        });
+        app.batch_ids = vec![1, 2];
+        app.checked_since_summary = vec![1];
+        app.batch_deferred = vec![2];
+        app.maybe_fire_batch_summary();
+        assert!(app.toast.is_none(), "summary must wait for the deferred game");
+        assert_eq!(app.batch_ids.len(), 2);
+
+        assert!(app.resolve_deferred_verify(2, true));
+        assert!(app.batch_ids.is_empty(), "batch consumed on resolution");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|t| t.message.contains("up to date")),
+            "{:?}",
+            app.toast.as_ref().map(|t| &t.message)
+        );
+        drop(app);
+    }
+
+    #[test]
+    fn save_edit_refuses_empty_name_and_unknown_game_without_phantom_success() {
+        let mut app = App::test_app(crate::model::Library {
+            games: vec![game(1, true, false)],
+            ..Default::default()
+        });
+        app.selected = Some(1);
+        app.edit.name = "  ".into();
+        app.edit.url = String::new();
+        app.edit.version = "v1.0".into();
+        assert!(!app.save_edit(1), "empty name refuses the save");
+        assert_eq!(app.library.games[0].name, "game1", "stored name untouched");
+
+        app.edit.name = "Renamed".into();
+        assert!(!app.save_edit(999), "unknown id: no phantom success");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_none_or(|t| !t.message.contains("Changes saved")),
+            "no success toast for a game that does not exist"
+        );
+        drop(app);
     }
 }

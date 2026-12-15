@@ -45,8 +45,10 @@ use eframe::egui;
 /// the trailing slash also stops a prefix collision between thread ids
 /// (.1 vs .12).
 fn thread_path_json(expected_url: &str) -> String {
+    // An unparseable expected URL must yield a path that can never match
+    // ("" would make `startsWith("")` vacuously true on every page).
     let path = reqwest::Url::parse(expected_url).map_or_else(
-        |_| String::new(),
+        |_| "\u{0}z95-invalid-thread".to_string(),
         |url| {
             let mut path = url.path().to_string();
             if !path.ends_with('/') {
@@ -55,13 +57,18 @@ fn thread_path_json(expected_url: &str) -> String {
             path
         },
     );
-    serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".to_string())
+    serde_json::to_string(&path).unwrap_or_else(|_| "\"\\u0000z95-invalid-thread\"".to_string())
 }
+
+/// JS host check for thread pages: exact F95Zone hosts only (a suffix
+/// check would accept lookalikes like `evilsite-f95zone.to`).
+const THREAD_HOST_CHECK: &str =
+    "['f95zone.to', 'www.f95zone.to'].includes(location.hostname)";
 
 fn extract_script(expected_url: &str) -> String {
     let path_json = thread_path_json(expected_url);
     format!(
-        "(() => {{ const ready = location.pathname.startsWith({path_json}) && !!document.querySelector('h1.p-title-value') && !document.title.startsWith('Just a moment'); return ready ? document.documentElement.outerHTML : ''; }})()"
+        "(() => {{ const ready = {THREAD_HOST_CHECK} && location.pathname.startsWith({path_json}) && !!document.querySelector('h1.p-title-value') && !document.title.startsWith('Just a moment'); return ready ? document.documentElement.outerHTML : ''; }})()"
     )
 }
 
@@ -75,7 +82,7 @@ fn extract_script(expected_url: &str) -> String {
 fn thread_probe_script(expected_url: &str) -> String {
     let path_json = thread_path_json(expected_url);
     format!(
-        "(() => {{ if (location.pathname.startsWith({path_json}) && !!document.querySelector('h1.p-title-value') && !document.title.startsWith('Just a moment')) return 'ready'; \
+        "(() => {{ if ({THREAD_HOST_CHECK} && location.pathname.startsWith({path_json}) && !!document.querySelector('h1.p-title-value') && !document.title.startsWith('Just a moment')) return 'ready'; \
          const text = document.body ? document.body.innerText : ''; \
          if (text.includes('You are unable to access') || text.includes('Why have I been blocked?') || document.title.startsWith('Attention Required')) return 'blocked'; \
          const challenge = document.title.startsWith('Just a moment') || !!document.querySelector('iframe[src*=\"challenges.cloudflare.com\"], .cf-challenge, #challenge-form'); \
@@ -92,7 +99,7 @@ fn thread_probe_script(expected_url: &str) -> String {
 /// HTML this returns.
 fn search_extract_script() -> &'static str {
     "(() => { const blocked = !!document.querySelector('[class*=\"anomaly\"]') || document.title.startsWith('Just a moment'); \
-     const ready = location.hostname.endsWith('duckduckgo.com') && !blocked && \
+     const ready = ['duckduckgo.com', 'html.duckduckgo.com'].includes(location.hostname) && !blocked && \
      (!!document.querySelector('a.result__a') || !!document.querySelector('#links, .results')); \
      return ready ? document.documentElement.outerHTML : ''; })()"
 }
@@ -105,12 +112,30 @@ fn search_extract_script() -> &'static str {
 /// showing), or `loading`.
 fn search_probe_script() -> &'static str {
     "(() => { const challenged = !!document.querySelector('[class*=\"anomaly\"]') || document.title.startsWith('Just a moment'); \
-     const ready = location.hostname.endsWith('duckduckgo.com') && !challenged && \
+     const ready = ['duckduckgo.com', 'html.duckduckgo.com'].includes(location.hostname) && !challenged && \
      (!!document.querySelector('a.result__a') || !!document.querySelector('#links, .results')); \
      if (ready) return 'ready'; \
      const text = document.body ? document.body.innerText : ''; \
      if (text.includes('You are unable to access') || text.includes('Why have I been blocked?') || document.title.startsWith('Attention Required')) return 'blocked'; \
      return challenged ? 'challenge' : 'loading'; })()"
+}
+
+/// Whether a verification browser may navigate to `candidate`: search
+/// sessions stay on DuckDuckGo's HTTPS search pages; thread sessions stay
+/// on F95Zone thread pages (plus Cloudflare's own challenge paths on the
+/// same host). The whole-domain allowance this replaced let a shown
+/// browser wander the persistent profile to login/logout/account pages.
+/// Applied to the initial URL as well as every navigation.
+fn navigation_allowed(search: bool, candidate: &str) -> bool {
+    if search {
+        crate::f95::is_duckduckgo_https_url(candidate)
+    } else {
+        crate::f95::is_f95_https_url(candidate)
+            && reqwest::Url::parse(candidate).is_ok_and(|parsed| {
+                let path = parsed.path();
+                path.starts_with("/threads/") || path.starts_with("/cdn-cgi/")
+            })
+    }
 }
 
 /// The egui id of the verification pane's embedded view, shared between the
@@ -218,6 +243,11 @@ impl BrowserView {
         url: &str,
         search: bool,
     ) -> Result<Self, String> {
+        // Validate the initial URL too — containment must not rest solely
+        // on the navigation handler, which never sees the first load.
+        if !navigation_allowed(search, url) {
+            return Err("refusing to open the verification browser on a disallowed address".into());
+        }
         #[cfg(windows)]
         {
             let profile_dir = crate::settings::webview_profile_dir();
@@ -228,13 +258,7 @@ impl BrowserView {
                 .with_url(url)
                 .with_visible(false)
                 .with_devtools(false)
-                .with_navigation_handler(move |url| {
-                    if search {
-                        crate::f95::is_duckduckgo_https_url(&url)
-                    } else {
-                        crate::f95::is_f95_https_url(&url)
-                    }
-                })
+                .with_navigation_handler(move |url| navigation_allowed(search, &url))
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
                 .with_download_started_handler(|_, _| false)
                 .build_as_child(parent)
@@ -386,6 +410,7 @@ impl BrowserView {
 mod tests {
     use super::{
         extract_script,
+        navigation_allowed,
         pv_present,
         search_extract_script,
         search_probe_script,
@@ -399,9 +424,18 @@ mod tests {
         let script = extract_script("https://f95zone.to/threads/some-game.247448");
         assert!(script.contains("\"/threads/some-game.247448/\""), "{script}");
         assert!(script.contains("location.pathname.startsWith"), "{script}");
-        // An unparseable expectation falls back to an empty path (the
-        // selector/title checks still gate the answer).
-        assert!(extract_script("not a url").contains("\"\""));
+        // The host check is exact-match, not a suffix check a lookalike
+        // host could satisfy.
+        assert!(
+            script.contains("['f95zone.to', 'www.f95zone.to'].includes(location.hostname)"),
+            "{script}"
+        );
+        assert!(!script.contains("endsWith"), "{script}");
+        // An unparseable expectation must never match any page path
+        // (an empty startsWith needle would be vacuously true everywhere).
+        let invalid = extract_script("not a url");
+        assert!(!invalid.contains("\"\""), "{invalid}");
+        assert!(invalid.contains("z95-invalid-thread"), "{invalid}");
     }
 
     #[test]
@@ -410,7 +444,13 @@ mod tests {
         // anomaly bot-check (and any Cloudflare challenge) gone and either
         // result links or the results container present.
         let script = search_extract_script();
-        assert!(script.contains("duckduckgo.com"), "{script}");
+        // Exact-host list, never a suffix check (`evilduckduckgo.com`
+        // ends with duckduckgo.com too).
+        assert!(
+            script.contains("['duckduckgo.com', 'html.duckduckgo.com'].includes(location.hostname)"),
+            "{script}"
+        );
+        assert!(!script.contains("endsWith"), "{script}");
         assert!(script.contains("anomaly"), "{script}");
         assert!(script.contains("Just a moment"), "{script}");
         assert!(script.contains("a.result__a"), "{script}");
@@ -442,6 +482,21 @@ mod tests {
         assert!(search.contains("'challenge'"), "{search}");
         assert!(search.contains("'loading'"), "{search}");
         assert!(search.contains("'ready'"), "{search}");
+    }
+
+    #[test]
+    fn navigation_is_confined_to_thread_and_search_paths() {
+        // Thread sessions: thread pages and Cloudflare's own paths only —
+        // no login/logout/account wandering in the persistent profile.
+        assert!(navigation_allowed(false, "https://f95zone.to/threads/game.1/"));
+        assert!(navigation_allowed(false, "https://f95zone.to/cdn-cgi/challenge-platform/x"));
+        assert!(!navigation_allowed(false, "https://f95zone.to/login/"));
+        assert!(!navigation_allowed(false, "https://f95zone.to/logout/"));
+        assert!(!navigation_allowed(false, "https://evil.example/threads/game.1/"));
+        // Search sessions: DuckDuckGo HTTPS only.
+        assert!(navigation_allowed(true, "https://html.duckduckgo.com/html/?q=x"));
+        assert!(!navigation_allowed(true, "https://f95zone.to/threads/game.1/"));
+        assert!(!navigation_allowed(true, "https://evilduckduckgo.com/html/"));
     }
 
     #[test]

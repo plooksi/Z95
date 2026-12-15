@@ -114,6 +114,16 @@ fn caption_button(ui: &mut egui::Ui, p: &Palette, kind: Caption, tooltip: &str) 
         painter.rect_filled(rect, CornerRadius::ZERO, fill);
     }
     draw_glyph(painter, rect.center(), kind, tint);
+    if response.has_focus() {
+        painter.rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::ZERO,
+            egui::Stroke::new(1.5, p.focus_stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // Unnamed icon-only stop without this: the tooltip text is the name.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
 
     response.on_hover_text(tooltip)
 }
@@ -244,6 +254,137 @@ pub fn window_border(ui: &egui::Ui, p: &Palette, maximized: bool) {
 mod tests {
     use super::{title_bar, resize_handles, window_border, egui};
     use crate::theme;
+
+    /// Regression probe: pressing on the title bar and dragging must emit
+    /// `ViewportCommand::StartDrag` (that is what moves the undecorated
+    /// window). Simulates real pointer input against the same panel
+    /// layout `ui::shell` uses.
+    #[test]
+    fn title_bar_drag_emits_start_drag() {
+        let ctx = theme::test_context(theme::Mode::Dark);
+        let p = theme::palette(theme::Mode::Dark, theme::f95_red());
+        let mut time = 0.0f64;
+        let mut saw_start_drag = false;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.016;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                time: Some(time),
+                predicted_dt: 0.016,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ctx| {
+                egui::Panel::top("title_bar")
+                    .exact_size(super::TITLE_BAR_HEIGHT)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::NONE.fill(p.layer))
+                    .show(ctx, |ui| {
+                        title_bar(ui, &p);
+                    });
+                egui::CentralPanel::default().show(ctx, |_| {});
+            });
+            output.textures_delta.clear();
+            for viewport in output.viewport_output.values() {
+                let mut commands = &viewport.commands;
+                if commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, egui::ViewportCommand::StartDrag))
+                {
+                    saw_start_drag = true;
+                }
+                let _ = &mut commands;
+            }
+        };
+        let press = egui::pos2(200.0, 16.0);
+        frame(vec![]); // warm-up
+        frame(vec![
+            egui::Event::PointerMoved(press),
+            egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ]);
+        // Drag well past any threshold, over several frames.
+        for i in 1..=6 {
+            let pos = egui::pos2(200.0 + 20.0 * i as f32, 16.0);
+            frame(vec![egui::Event::PointerMoved(pos)]);
+        }
+        assert!(saw_start_drag, "dragging the title bar never emitted StartDrag");
+    }
+
+    /// Same drag, but through the real `ui::shell`: everything the shell
+    /// draws after the title bar (panels, toast, border, resize grips)
+    /// must leave the title-bar drag reachable.
+    #[test]
+    fn shell_title_bar_drag_emits_start_drag() {
+        // Grab points across the bar: logo, title text, empty middle,
+        // and just left of the caption buttons.
+        for press in [
+            egui::pos2(28.0, 16.0),
+            egui::pos2(55.0, 16.0),
+            egui::pos2(400.0, 16.0),
+            egui::pos2(850.0, 16.0),
+        ] {
+            let ctx = theme::test_context(theme::Mode::Dark);
+            let p = theme::palette(theme::Mode::Dark, theme::f95_red());
+            let mut app = crate::app::App::test_app(crate::model::Library::default());
+            let mut time = 0.0f64;
+            let mut saw_start_drag = false;
+            let mut frame = |events: Vec<egui::Event>| {
+                time += 0.016;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 700.0),
+                    )),
+                    events,
+                    time: Some(time),
+                    predicted_dt: 0.016,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::ui::shell(&mut app, ui, p);
+                    });
+                });
+                output.textures_delta.clear();
+                for viewport in output.viewport_output.values() {
+                    if viewport
+                        .commands
+                        .iter()
+                        .any(|cmd| matches!(cmd, egui::ViewportCommand::StartDrag))
+                    {
+                        saw_start_drag = true;
+                    }
+                }
+            };
+            frame(vec![]);
+            frame(vec![
+                egui::Event::PointerMoved(press),
+                egui::Event::PointerButton {
+                    pos: press,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ]);
+            for i in 1..=6 {
+                let pos = egui::pos2(press.x + 20.0 * i as f32, 16.0);
+                frame(vec![egui::Event::PointerMoved(pos)]);
+            }
+            assert!(
+                saw_start_drag,
+                "dragging the shell's title bar at {press:?} never emitted StartDrag"
+            );
+        }
+    }
 
     /// Headless smoke test: the title bar (drag area, logo, caption buttons) and
     /// the resize grips lay out in a frame without panicking.
