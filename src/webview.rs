@@ -250,6 +250,11 @@ impl BrowserView {
         }
         #[cfg(windows)]
         {
+            // On GNU x86-64 builds the WebView2 loader entry points are
+            // defined by our runtime-load shim (see `webview2_loader`);
+            // reference them so they cannot be discarded as dead code.
+            #[cfg(all(target_env = "gnu", target_arch = "x86_64"))]
+            crate::webview2_loader::ensure_linked();
             let profile_dir = crate::settings::webview_profile_dir();
             std::fs::create_dir_all(&profile_dir)
                 .map_err(|e| format!("could not create the browser profile folder: {e}"))?;
