@@ -34,11 +34,20 @@ impl App {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(8.0);
-                    if widgets::button_text(ui, p, "Reset to default settings", false, true)
-                        .clicked()
-                    {
+                    if widgets::confirm_button_text(
+                        ui,
+                        p,
+                        "Reset to default settings",
+                        "Click again to reset",
+                        false,
+                        true,
+                    ) {
                         self.settings = settings::Settings::default();
                         self.save_settings();
+                        self.notify(
+                            crate::widgets::Severity::Success,
+                            "Settings reset to defaults",
+                        );
                     }
                 });
 
@@ -122,15 +131,46 @@ impl App {
         });
     }
 
-    /// Settings row for reopening the version-confirmation onboarding prompt.
+    /// Settings row for (re)running the version-confirmation onboarding
+    /// over *all* unconfirmed games — including ones skipped on an earlier
+    /// showing, whose checks are paused. Starting it this way asks about
+    /// the skipped ones again for this showing only (see
+    /// `OnboardingState::start`); it does not un-skip them permanently.
     fn onboarding_row(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let waiting = onboarding_candidates(&self.library.games).len();
         let paused = self.library.games.iter().filter(|g| g.fetch_paused()).count();
-        let note = if waiting > 0 {
+        // Every unconfirmed game: the never-asked (`waiting`) plus the
+        // previously skipped (`paused`), which are disjoint.
+        let unconfirmed = waiting + paused;
+        // Confirmed games whose files changed underneath them also need
+        // their version re-confirmed — in Details, via the suspected-
+        // update prompt there, not via onboarding (whose queue is the
+        // unconfirmed games above). Counted separately so this row never
+        // claims every version is confirmed while prompts are pending.
+        let suspected = self.library.games.iter().filter(|g| g.update_suspected).count();
+        let suspected_note = if suspected == 1 {
+            "1 game changed on disk since its version was confirmed — confirm it in its details if it was updated."
+                .to_string()
+        } else if suspected > 1 {
             format!(
-                "{} still {} a confirmed installed version.",
-                counted(waiting, "game", "games"),
-                if waiting == 1 { "needs" } else { "need" }
+                "{suspected} games changed on disk since their versions were confirmed — confirm them in their details if they were updated."
+            )
+        } else {
+            String::new()
+        };
+        let mut note = if unconfirmed == 0 {
+            if suspected == 0 {
+                "Every game's installed version is confirmed.".to_string()
+            } else {
+                suspected_note.clone()
+            }
+        } else if paused > 0 && waiting > 0 {
+            format!(
+                "{} still {} a confirmed installed version ({} {} skipped in onboarding).",
+                counted(unconfirmed, "game", "games"),
+                if unconfirmed == 1 { "needs" } else { "need" },
+                counted(paused, "game", "games"),
+                if paused == 1 { "was" } else { "were" }
             )
         } else if paused > 0 {
             format!(
@@ -139,8 +179,16 @@ impl App {
                 if paused == 1 { "has" } else { "have" }
             )
         } else {
-            "Every game's installed version is confirmed.".to_string()
+            format!(
+                "{} still {} a confirmed installed version.",
+                counted(waiting, "game", "games"),
+                if waiting == 1 { "needs" } else { "need" }
+            )
         };
+        if unconfirmed > 0 && suspected > 0 {
+            note.push(' ');
+            note.push_str(&suspected_note);
+        }
 
         ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
@@ -148,10 +196,18 @@ impl App {
                 ui.label(RichText::new(note).small().color(p.text_secondary));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::button_text(ui, p, "Review", false, waiting > 0).clicked() {
-                    self.onboarding.open = true;
-                    self.onboarding.answered = 0;
-                    self.onboarding.current = None;
+                if widgets::button_text(ui, p, "Handle all unconfirmed games", false, unconfirmed > 0)
+                    .on_hover_text(
+                        "Run the onboarding prompt again over every game without a confirmed \
+                         installed version, including any skipped earlier.",
+                    )
+                    .clicked()
+                {
+                    // Onboarding is full-screen: close Settings so the
+                    // showing never starts invisibly behind it.
+                    self.settings_open = false;
+                    self.onboarding.start(true);
+                    self.onboarding.snapshot_queue(&self.library.games);
                 }
             });
         });

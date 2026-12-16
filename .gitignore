@@ -1,4 +1,14 @@
 target
-tools
+docs
 .idea
 .vscode
+# Icon source download (tools/prepare_icons.py reads it; not committed)
+assets/fluent
+# Intermediate cargo-about output (slimmed by tools/slim_licenses.py)
+licenses.raw.json
+# Runtime data should never appear in the repo
+*.bak
+*.corrupt-*
+*.tmp-*
+# Don't distribute webviewer2loader.dll or other build requirement dlls.
+*.dll

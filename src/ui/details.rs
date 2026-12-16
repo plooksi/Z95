@@ -93,6 +93,56 @@ impl App {
 
                 labeled_input(ui, p, "Installed version", &mut self.edit.version);
 
+                // The game's files changed under its confirmed version
+                // (a manual update, an external patcher — the folder name
+                // never changed, so scans otherwise see nothing). Ask
+                // rather than silently trusting the stale version: mark
+                // the last checked version installed if that is what
+                // happened, or dismiss it as seen.
+                if game.update_suspected {
+                    let newer_latest = game.latest_version.as_ref().is_some_and(|latest| {
+                        crate::model::is_newer(latest, &game.installed_version)
+                    });
+                    let note = match &game.latest_version {
+                        Some(latest) if newer_latest => format!(
+                            "This game’s files changed since its version was confirmed. \
+                             Mark version {} as installed if you updated it — or type the \
+                             actual version above first.",
+                            display_version(latest)
+                        ),
+                        _ => "This game’s files changed since its version was confirmed. \
+                              If you updated it, correct the installed version above and confirm."
+                            .to_string(),
+                    };
+                    ui.horizontal_top(|ui| {
+                        ui.add(icons::image(icons::warning(), p.warning));
+                        ui.add(
+                            egui::Label::new(RichText::new(note).small().color(p.warning)).wrap(),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let (label, enabled) = match &game.latest_version {
+                            Some(latest) if newer_latest => {
+                                (format!("Mark {} installed", display_version(latest)), true)
+                            }
+                            _ => ("Confirm version".to_string(), !self.edit.version.trim().is_empty()),
+                        };
+                        if widgets::button(ui, p, icons::checkmark(), &label, false, enabled)
+                            .clicked()
+                        {
+                            action = Some(DetailAction::ConfirmUpdatedVersion);
+                        }
+                        if widgets::button(ui, p, icons::dismiss(), "Not an update", false, true)
+                            .on_hover_text("The installed version is still correct. Remember the files as seen, and only ask again if they change again.")
+                            .clicked()
+                        {
+                            action = Some(DetailAction::DismissUpdatedVersion);
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+
                 if !game.version_confirmed {
                     let note = if game.fetch_paused() {
                         "Skipped in onboarding — confirm the installed version above to resume checks."
@@ -139,7 +189,9 @@ impl App {
                     if widgets::button(ui, p, icons::checkmark(), "Save", true, dirty).clicked() {
                         action = Some(DetailAction::Save);
                     }
-                    if widgets::button(ui, p, icons::arrow_clockwise(), "Check now", false, !game.busy && !game.fetch_paused() && !game.thread_url.is_empty()).clicked() {
+                    // Enabled by the address *as typed* (the handler saves/
+                    // validates it first), not only by a previously saved one.
+                    if widgets::button(ui, p, icons::arrow_clockwise(), "Check now", false, !game.busy && !game.fetch_paused() && !self.edit.url.trim().is_empty()).clicked() {
                         action = Some(DetailAction::Check);
                     }
                     if widgets::button(ui, p, icons::folder(), "Open folder", false, true).clicked() {
@@ -177,10 +229,17 @@ impl App {
                 ui.add_space(16.0);
                 ui.separator();
                 ui.add_space(8.0);
-                if widgets::button(ui, p, icons::delete(), "Forget game", false, true)
-                    .on_hover_text("Remove from the library. The folder won't be re-added automatically.")
-                    .clicked()
-                {
+                // Two-click confirmation: forgetting is irreversible
+                // (thread URL/versions are discarded with the entry).
+                if widgets::confirm_button(
+                    ui,
+                    p,
+                    icons::delete(),
+                    "Forget game",
+                    "Click again to forget",
+                    false,
+                    true,
+                ) {
                     action = Some(DetailAction::Forget);
                 }
             });
@@ -191,7 +250,12 @@ impl App {
 
 fn labeled_input(ui: &mut egui::Ui, p: &Palette, label: &str, value: &mut String) {
     ui.label(RichText::new(label).small().color(p.text_secondary));
-    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+    // Name the field for assistive technology: a painted label above a
+    // field is not an association the accessibility tree can use.
+    let response = ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::TextInput, true, label)
+    });
     ui.add_space(8.0);
 }
 

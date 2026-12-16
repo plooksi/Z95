@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::app::{onboarding_candidates, App};
+use crate::app::{App, VerifyKind};
 use crate::theme::Palette;
 use crate::{frame, icons, widgets};
 
@@ -46,8 +46,13 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
         .show(ui, |ui| frame::title_bar(ui, &p));
 
     // Full-screen onboarding takes the whole area under the title bar while
-    // it is showing; the normal panes only appear once it is done.
-    if app.onboarding.open && !onboarding_candidates(&app.library.games).is_empty() {
+    // it is showing; the normal panes only appear once it is done. In demo
+    // mode the candidates are the synthetic demo games, not the library's.
+    let has_onboarding_candidates = !app.onboarding.queue(&app.library.games).is_empty();
+    // A running browser verification covers onboarding in the central
+    // panel below: the session keeps polling behind this branch, and the
+    // page simply resumes when it ends.
+    if app.onboarding.open && has_onboarding_candidates && app.verify.is_none() {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -60,9 +65,11 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
         frame::resize_handles(ui, app.window.maximized);
         return;
     }
-    if app.onboarding.open {
+    if app.onboarding.open && !has_onboarding_candidates {
         // The queue drained (last game answered on the previous frame).
-        app.onboarding.open = false;
+        // (Not merely because a verification is covering the page: that
+        // must leave `open` set so onboarding resumes afterwards.)
+        app.onboarding.close();
     }
 
     egui::Panel::left("nav")
@@ -99,13 +106,32 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
         }
     }
 
+    // An active browser verification (see `crate::webview`) replaces the
+    // central page: egui only draws its header/instructions around the
+    // reserved rect, the native webview itself is placed by the app's
+    // `output_hook`. Controls stay outside that rect, so the webview
+    // (which sits above egui's surface) never covers anything clickable.
+    let mut cancel_verify = false;
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
                 .fill(p.layer)
                 .inner_margin(egui::Margin::same(24)),
         )
-        .show(ui, |ui| app.content(ui, &p));
+        .show(ui, |ui| {
+            // Verify takes precedence over every other central page
+            // (Settings included): a session — hidden-first included —
+            // must never be stranded invisible with its Cancel button
+            // unreachable behind another page.
+            if app.verify.is_some() {
+                cancel_verify = verify_page(app, ui, &p);
+            } else {
+                app.content(ui, &p);
+            }
+        });
+    if cancel_verify {
+        app.cancel_verify();
+    }
 
     show_toast(app, ui, &p);
 
@@ -159,6 +185,91 @@ pub(crate) fn suggested_thread_prompt(
         }
     });
     action
+}
+
+/// The browser-verification page (see `crate::webview`): header and
+/// instructions in egui around the rect reserved for the native webview,
+/// which the app's `output_hook` moves into place. Returns true when the
+/// user cancels (the caller then ends the session).
+fn verify_page(app: &mut App, ui: &mut egui::Ui, p: &Palette) -> bool {
+    let game_name = app
+        .verify
+        .as_ref()
+        .and_then(|session| {
+            app.library
+                .games
+                .iter()
+                .find(|game| game.id == session.game_id)
+        })
+        .map(|game| game.name.clone())
+        // Gameless sessions (the demo, or a game forgotten mid-verification)
+        // still get a sane heading.
+        .unwrap_or_else(|| "thread".to_string());
+    // Thread sessions verify a thread page; search sessions solve
+    // DuckDuckGo's bot check and read its results. Heading and
+    // instructions say which is happening.
+    let is_search = app
+        .verify
+        .as_ref()
+        .is_some_and(|session| matches!(session.kind, VerifyKind::Search { .. }));
+    // Sessions start hidden (see `crate::webview`): while `shown` is false
+    // the browser may still load the page on its own, so the pane says so
+    // instead of presenting an empty area as if a browser were showing.
+    let shown = app.verify.as_ref().is_some_and(|session| session.shown);
+    let heading = match (is_search, shown) {
+        (true, true) => format!("Solve the search check for {game_name}"),
+        (true, false) => format!("Checking the search for {game_name}"),
+        (false, true) => format!("Pass the Cloudflare check for {game_name}"),
+        (false, false) => format!("Checking {game_name}"),
+    };
+    let instructions = if !shown {
+        "The browser is checking in the background. If a check needs you, it will appear \
+         here — the page is loaded for you, there is nowhere to navigate."
+    } else if is_search {
+        "If a DuckDuckGo check appears below, complete it — the search results then load \
+         normally and this app reads them automatically. Candidates are still verified \
+         against F95Zone and only ever suggested, never saved unchecked."
+    } else {
+        "If a Cloudflare check appears below, complete it — the thread then loads \
+         normally and this app reads it automatically. The page is only read, \
+         nothing is submitted or downloaded."
+    };
+    let mut cancel = false;
+    ui.horizontal(|ui| {
+        // Fit the heading into the width left by Cancel: game names can
+        // exceed the pane (the screenshot that motivated this), and an
+        // untruncated label shoved the button off-screen — leaving no way
+        // out of a stuck session. `fitted_label` ellipsizes and offers
+        // the full heading on hover.
+        let heading_width = (ui.available_width() - 104.0).max(40.0);
+        widgets::fitted_label(
+            ui,
+            &heading,
+            egui::FontId::proportional(18.0),
+            p.text,
+            heading_width,
+            true,
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if widgets::button(ui, p, icons::dismiss(), "Cancel", false, true).clicked() {
+                cancel = true;
+            }
+        });
+    });
+    ui.add_space(4.0);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(instructions)
+                .small()
+                .color(p.text_secondary),
+        )
+        .wrap(),
+    );
+    ui.add_space(8.0);
+    // Above egui's surface: the native child window draws here and takes
+    // its own input (see `App::output_hook`).
+    ui.add(egui::EmbeddedView::new(crate::webview::view_id()).above());
+    cancel
 }
 
 /// The transient toast (batch-check summaries): a card hovering at the top
@@ -254,6 +365,7 @@ mod tests {
         settings_open: bool,
         pending: usize,
         toast: Option<ToastState>,
+        onboarding_demo: bool,
     ) -> String {
         let ctx = theme::test_context(Mode::Dark);
 
@@ -262,10 +374,14 @@ mod tests {
                 games: vec![test_game(1, true, false)],
                 ..Default::default()
             },
+            skipped_folders: Vec::new(),
             worker: Worker::spawn(ctx.clone()),
             pending,
             batch_failed: 0,
             checked_since_summary: Vec::new(),
+            batch_ids: Vec::new(),
+            batch_deferred: Vec::new(),
+            window_dirty_since: None,
             settings: Default::default(),
             window: Default::default(),
             system_dark: true,
@@ -285,7 +401,16 @@ mod tests {
             search: String::new(),
             toast,
             updates_collapsed: false,
+            webview2_available: false,
+            embedded_views: None,
+            verify: None,
+            verify_queue: Default::default(),
+            auto_verify_suppressed: false,
         };
+        if onboarding_demo {
+            app.onboarding.demo = crate::app::demo_onboarding_games();
+            app.onboarding.open = true;
+        }
         // Warm-up frame: egui areas position themselves from the previous
         // frame's rect, so an anchored area's first frame is not its
         // steady state.
@@ -295,9 +420,8 @@ mod tests {
         let output = theme::run_headless(&ctx, Mode::Dark, egui::vec2(1400.0, 800.0), |ui, p| {
             shell(&mut app, ui, *p);
         });
-        // `Drop` for App saves the window placement to the real user config
-        // dir; a test must not do that.
-        std::mem::forget(app);
+        // Dropping is safe: window placement saves from `logic`, not `Drop`.
+        drop(app);
 
         let mut text = String::new();
         shape_texts(&output.shapes, &mut text);
@@ -310,14 +434,14 @@ mod tests {
     /// retained, so closing Settings brings it back).
     #[test]
     fn details_pane_hides_while_settings_is_open() {
-        let with_settings = rendered_text(true, 0, None);
+        let with_settings = rendered_text(true, 0, None, false);
         assert!(with_settings.contains("Settings"), "settings page drawn");
         assert!(
             !with_settings.contains("Display name"),
             "details pane must be hidden while Settings is open"
         );
 
-        let without_settings = rendered_text(false, 0, None);
+        let without_settings = rendered_text(false, 0, None, false);
         assert!(
             without_settings.contains("Display name"),
             "details pane drawn when Settings is closed"
@@ -329,7 +453,7 @@ mod tests {
     /// expires instead of taking layout space above the list.
     #[test]
     fn checking_state_on_button_and_summary_toasts() {
-        let checking = rendered_text(false, 2, None);
+        let checking = rendered_text(false, 2, None, false);
         assert!(
             checking.contains("Checking...") && !checking.contains("Checking 2"),
             "button shows a constant checking label, whatever the count: {checking:?}"
@@ -340,7 +464,7 @@ mod tests {
             message: "3 games have updates available".to_string(),
             expires: Instant::now() + Duration::from_secs(5),
         };
-        let toasted = rendered_text(false, 0, Some(toast));
+        let toasted = rendered_text(false, 0, Some(toast), false);
         assert!(
             toasted.contains("have updates available"),
             "active toast drawn: {toasted:?}"
@@ -351,10 +475,27 @@ mod tests {
             message: "3 games have updates available".to_string(),
             expires: Instant::now() - Duration::from_secs(1),
         };
-        let gone = rendered_text(false, 0, Some(expired));
+        let gone = rendered_text(false, 0, Some(expired), false);
         assert!(
             !gone.contains("have updates available"),
             "expired toast must not be drawn"
+        );
+    }
+
+    /// The onboarding demo mode (`Z95_DEMO_ONBOARDING=1`) shows the real
+    /// full-screen onboarding page over synthetic games in the real shell:
+    /// heading, progress, first demo game and its form, and none of the
+    /// normal panes behind it.
+    #[test]
+    fn onboarding_demo_page_renders_over_demo_games() {
+        let text = rendered_text(false, 0, None, true);
+        assert!(text.contains("Set up your games"), "heading drawn: {text:?}");
+        assert!(text.contains("3 to go"), "progress drawn: {text:?}");
+        assert!(text.contains("Demo Game One"), "first demo game drawn: {text:?}");
+        assert!(text.contains("Confirm version"), "confirm action drawn: {text:?}");
+        assert!(
+            !text.contains("Display name"),
+            "normal details pane must not show behind onboarding: {text:?}"
         );
     }
 }

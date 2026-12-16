@@ -41,17 +41,16 @@ impl App {
                         || dep.licenses.iter().any(|i| {
                             data.licenses
                                 .get(*i)
-                                .map_or(false, |lt| lt.id.to_lowercase().contains(&query))
+                                .is_some_and(|lt| lt.id.to_lowercase().contains(&query))
                         })
                 })
                 .map(|(i, _)| i)
                 .collect();
             self.licenses.filter_cache = Some(self.licenses.query.clone());
-            if let Some(sel) = self.licenses.selected {
-                if !self.licenses.filtered.contains(&sel) {
+            if let Some(sel) = self.licenses.selected
+                && !self.licenses.filtered.contains(&sel) {
                     self.licenses.selected = None;
                 }
-            }
         }
 
         ui.label(
@@ -138,16 +137,14 @@ impl App {
         // (filtered position, current animated extra height) for the open crate
         // and, while it closes, the previous one.
         let mut expanded: Vec<(usize, f32)> = Vec::new();
-        if let (Some(pos), extra) = (selected_pos, open_extra) {
-            if extra > 0.0 {
+        if let (Some(pos), extra) = (selected_pos, open_extra)
+            && extra > 0.0 {
                 expanded.push((pos, extra));
             }
-        }
-        if let (Some(pos), extra) = (prev_pos, prev_extra) {
-            if extra > 0.0 {
+        if let (Some(pos), extra) = (prev_pos, prev_extra)
+            && extra > 0.0 {
                 expanded.push((pos, extra));
             }
-        }
 
         let filtered: &[usize] = &self.licenses.filtered;
         let palette = *p;
@@ -200,8 +197,7 @@ impl App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     ui.skip_ahead_auto_ids(first);
                     let font = FONT_BODY;
-                    for row in first..last {
-                        let crate_idx = filtered[row];
+                    for &crate_idx in filtered.iter().skip(first).take(last - first) {
                         let dep = &data.crates[crate_idx];
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), ROW_HEIGHT),

@@ -1,6 +1,10 @@
-//! Icons. The UI icons come from Microsoft's Fluent UI System Icons (MIT licence), 24px
-//! Regular, prepared into assets/icons by tools/prepare_icons.py. They are drawn white and
-//! tinted at run time. The logo files are drawn in full colour.
+//! Icons. The shipped UI icons are a 16px white stroke set in assets/icons
+//! (tinted at run time). `tools/prepare_icons.py` can regenerate the same
+//! file names from Microsoft's Fluent UI System Icons (MIT licence; see
+//! assets/icons/LICENSE-fluentui-system-icons.txt) — note that running it
+//! replaces the hand-made stroke artwork with Fluent's 24px Regular style,
+//! so re-check the visuals after regenerating. The logo files are drawn in
+//! full colour.
 
 use eframe::egui::{self, Color32, ImageSource, Vec2};
 
@@ -71,8 +75,14 @@ pub fn logo_badge() -> ImageSource<'static> {
 
 /// Window and taskbar icon: 64 x 64 RGBA pixels rendered from the Z95 badge.
 pub fn window_icon() -> egui::IconData {
+    let rgba = include_bytes!("../assets/branding/z95-64.rgba");
+    debug_assert_eq!(
+        rgba.len(),
+        64 * 64 * 4,
+        "z95-64.rgba must be exactly 64x64 RGBA (regenerate with tools/render_branding.py)"
+    );
     egui::IconData {
-        rgba: include_bytes!("../assets/branding/z95-64.rgba").to_vec(),
+        rgba: rgba.to_vec(),
         width: 64,
         height: 64,
     }

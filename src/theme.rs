@@ -82,7 +82,13 @@ pub struct Palette {
     /// never flips colour on hover when a fill sits near the contrast crossover.
     pub on_accent: Color32,
     /// Accent used for text and icons on the current background.
+    /// Contrast-derived (see `accessible_variant`): always ≥4.5:1 against
+    /// the mode's surfaces, even for extreme Windows accents (a pale
+    /// yellow in light mode used to be ~2:1 as text).
     pub accent_text: Color32,
+    /// Accent used for focus rings/borders. Contrast-derived the same
+    /// way, at the 3:1 non-text threshold against the mode's surfaces.
+    pub focus_stroke: Color32,
     pub success: Color32,
     pub warning: Color32,
     pub error: Color32,
@@ -137,6 +143,24 @@ pub fn best_text_color(bg: Color32) -> Color32 {
     }
 }
 
+/// Moves `fg` toward white (dark mode) or black (light mode), starting at
+/// mix `start`, until it reaches `min_contrast` against every background
+/// in `bgs` — or reaches the extreme. The extreme always passes against
+/// the surfaces it is paired with (white on the dark palette, black on
+/// the light one), so the loop terminates with a passing colour for any
+/// accent, however extreme.
+fn accessible_variant(fg: Color32, bgs: &[Color32], dark: bool, start: f32, min_contrast: f32) -> Color32 {
+    let extreme = if dark { Color32::WHITE } else { Color32::BLACK };
+    let mut t = start;
+    loop {
+        let candidate = mix(fg, extreme, t);
+        if bgs.iter().all(|bg| contrast(candidate, *bg) >= min_contrast) || t >= 1.0 {
+            return candidate;
+        }
+        t = (t + 0.02).min(1.0);
+    }
+}
+
 /// Full palette for a mode and accent colour. Primary fills are derived from the
 /// accent so an accent-coloured primary button always reads as white-on-colour:
 /// a little darker than the accent itself, lighter on hover, darker still pressed
@@ -154,10 +178,16 @@ pub fn palette(mode: Mode, accent: Color32) -> Palette {
     p.accent_fill_press = mix(accent, Color32::BLACK, 0.38);
     p.on_accent = best_text_color(p.accent_fill);
     // Accent used as text needs contrast against the background: lighten it on dark
-    // surfaces, darken it on light ones.
+    // surfaces, darken it on light ones — and keep going until it actually
+    // passes (a fixed 22–30% mix left extreme Windows accents at ~2:1).
+    let surfaces = [p.layer, p.surface, p.input, p.control];
     p.accent_text = match mode {
-        Mode::Dark => mix(accent, Color32::WHITE, 0.30),
-        Mode::Light => mix(accent, Color32::BLACK, 0.22),
+        Mode::Dark => accessible_variant(accent, &surfaces, true, 0.30, 4.5),
+        Mode::Light => accessible_variant(accent, &surfaces, false, 0.22, 4.5),
+    };
+    p.focus_stroke = match mode {
+        Mode::Dark => accessible_variant(accent, &surfaces, true, 0.0, 3.0),
+        Mode::Light => accessible_variant(accent, &surfaces, false, 0.0, 3.0),
     };
     // Hover fills are weakened tints of the accent over the mode's neutral
     // hover greys: recognisably the accent colour, but quiet enough that
@@ -195,6 +225,7 @@ impl Palette {
                 // from the actual accent every time.
                 on_accent: Color32::WHITE,
                 accent_text: rgb(242, 139, 139),
+                focus_stroke: f95_red(),
                 success: rgb(105, 219, 124),
                 warning: rgb(253, 202, 71),
                 error: rgb(255, 104, 106),
@@ -202,9 +233,9 @@ impl Palette {
             Mode::Light => Self {
                 layer: rgb(238, 240, 242),
                 surface: rgb(255, 255, 255),
-                // Light-mode zebra is deliberately subtle (close to the white
-                // row and the page shade); the dark-mode pair carries more contrast.
-                surface_alt: rgb(242, 243, 245),
+                // Light-mode zebra: subtle but visible (adjacent rows must
+                // actually differ; ~3–7 RGB levels was effectively invisible).
+                surface_alt: rgb(230, 231, 235),
                 surface_hover: rgb(225, 229, 233),
                 control: rgb(245, 246, 247),
                 control_hover: rgb(236, 238, 240),
@@ -214,7 +245,9 @@ impl Palette {
                 stroke_strong: rgb(154, 161, 168),
                 divider: rgb(216, 219, 222),
                 text: rgb(36, 38, 41),
-                text_secondary: rgb(107, 114, 128),
+                // Darkened from (107,114,128): that was 4.23:1 on `layer` at
+                // 12pt text sizes — below the 4.5 AA threshold.
+                text_secondary: rgb(94, 101, 112),
                 // The red darkened to the f95zone.to primary stop, for contrast on white.
                 accent: rgb(186, 69, 69),
                 accent_fill: rgb(168, 62, 62),
@@ -224,6 +257,7 @@ impl Palette {
                 // from the actual accent every time.
                 on_accent: Color32::WHITE,
                 accent_text: rgb(176, 58, 58),
+                focus_stroke: rgb(186, 69, 69),
                 success: rgb(21, 123, 46),
                 warning: rgb(154, 104, 0),
                 error: rgb(192, 39, 45),
@@ -304,6 +338,10 @@ pub fn apply(ctx: &egui::Context, mode: Mode, accent: Color32) {
 pub(crate) fn test_context(mode: Mode) -> egui::Context {
     let ctx = egui::Context::default();
     egui_extras::install_image_loaders(&ctx);
+    // Measure with the production font stack (Segoe UI when installed):
+    // height/layout assertions made against egui's fallback font were
+    // validating margins for a font the shipped app never uses.
+    install_fonts(&ctx);
     apply(&ctx, mode, f95_red());
     ctx
 }
@@ -360,7 +398,7 @@ fn visuals_for(mode: Mode, p: &Palette) -> Visuals {
     // (and the foreground of selected menu items), so it must be a visible accent
     // colour at a visible width in both modes — a white stroke is invisible on a
     // light input, which is exactly how text fields used to lose their borders.
-    v.selection.stroke = Stroke::new(1.5_f32, p.accent);
+    v.selection.stroke = Stroke::new(1.5_f32, p.focus_stroke);
 
     let radius = CornerRadius::same(4);
     let text = Stroke::new(1.0_f32, p.text);
@@ -387,18 +425,18 @@ fn visuals_for(mode: Mode, p: &Palette) -> Visuals {
         text,
         radius,
     );
-    // Pressed/open controls take the accent border.
+    // Pressed/open controls take the (contrast-checked) focus border.
     set_widget(
         &mut v.widgets.active,
         p.control_press,
-        Stroke::new(1.5_f32, p.accent),
+        Stroke::new(1.5_f32, p.focus_stroke),
         text,
         radius,
     );
     set_widget(
         &mut v.widgets.open,
         p.control_hover,
-        Stroke::new(1.5_f32, p.accent),
+        Stroke::new(1.5_f32, p.focus_stroke),
         text,
         radius,
     );
@@ -524,8 +562,9 @@ mod tests {
         apply(&ctx, Mode::Dark, blue);
         let first = snapshot(&ctx);
         let first_link = ctx.global_style().visuals.hyperlink_color;
-        // The focus border / selection stroke *is* the accent, by definition.
-        assert_eq!(first.3, blue);
+        // The focus border is the accent *adjusted for contrast* (see
+        // `palette`): it recolours with the accent but need not equal it.
+        assert_eq!(first.3, palette(Mode::Dark, blue).focus_stroke);
 
         apply(&ctx, Mode::Dark, f95_red());
         let second = snapshot(&ctx);
@@ -540,6 +579,44 @@ mod tests {
         apply(&ctx, Mode::Dark, blue);
         assert_eq!(snapshot(&ctx), first);
         assert_eq!(ctx.global_style().visuals.hyperlink_color, first_link);
+    }
+
+    #[test]
+    fn accent_text_and_focus_stroke_pass_contrast_for_extreme_accents() {
+        // The audit's failing corpus: pale yellow in light mode was ~2.16:1
+        // as text and ~1.3:1 as a focus stroke; near-black blue in dark
+        // mode ~2.62:1. Both derived colours must now pass their thresholds
+        // against every surface they are painted on.
+        let accents = [
+            f95_red(),
+            rgb(255, 225, 77),   // pale yellow
+            rgb(127, 219, 255),  // pale sky blue
+            rgb(10, 10, 120),    // near-black blue
+            rgb(240, 240, 240),  // near-white
+            rgb(15, 15, 15),     // near-black
+        ];
+        for accent in accents {
+            for mode in [Mode::Light, Mode::Dark] {
+                let p = palette(mode, accent);
+                for bg in [p.layer, p.surface, p.input, p.control] {
+                    assert!(
+                        contrast(p.accent_text, bg) >= 4.5,
+                        "accent_text {:?} on {bg:?} in {mode:?} for accent {accent:?}",
+                        p.accent_text
+                    );
+                    assert!(
+                        contrast(p.focus_stroke, bg) >= 3.0,
+                        "focus_stroke {:?} on {bg:?} in {mode:?} for accent {accent:?}",
+                        p.focus_stroke
+                    );
+                }
+                // Secondary text passes AA on the page colour in both modes.
+                assert!(
+                    contrast(p.text_secondary, p.layer) >= 4.5,
+                    "text_secondary on layer in {mode:?}"
+                );
+            }
+        }
     }
 
     #[test]

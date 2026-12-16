@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, FontId, RichText};
 
-use crate::app::{onboarding_candidates, App};
+use crate::app::App;
 use crate::f95;
 use crate::theme::{Palette, FONT_SMALL};
 use crate::widgets::{fitted_label, Severity};
@@ -45,13 +45,25 @@ impl App {
     /// for *all* remaining games, compactly: "Skip all" (for good) or
     /// "Not now" (asked again next launch).
     pub(crate) fn onboarding_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let candidates = onboarding_candidates(&self.library.games);
+        // Demo mode (see `DEMO_ONBOARDING_ENV`): the page runs over the
+        // synthetic demo games instead of the library, and its actions
+        // below mutate only that list (never persisted, no link search).
+        let demo = !self.onboarding.demo.is_empty();
+        // This showing's queue: the not-yet-asked games, plus — only in a
+        // "handle all unconfirmed" showing started from Settings — the
+        // previously skipped ones (see `OnboardingState::queue`).
+        let candidates = self.onboarding.queue(&self.library.games);
         let Some(id) = candidates.first().copied() else {
-            self.onboarding.open = false;
+            self.onboarding.close();
             return;
         };
-        let Some(game) = self.library.games.iter().find(|g| g.id == id).cloned() else {
-            self.onboarding.open = false;
+        let games = if demo {
+            &self.onboarding.demo
+        } else {
+            &self.library.games
+        };
+        let Some(game) = games.iter().find(|g| g.id == id).cloned() else {
+            self.onboarding.close();
             return;
         };
         if self.onboarding.current != Some(id) {
@@ -87,7 +99,17 @@ impl App {
                     } else {
                         1.0
                     };
-                    ui.add(egui::ProgressBar::new(fraction).desired_width(PROGRESS_WIDTH));
+                    // Animate towards the fraction rather than jumping a
+                    // step per answered game (egui repaint-requests while
+                    // the animation runs). Keyed by run so a fresh showing
+                    // starts at zero instead of sweeping back from the
+                    // previous run's end.
+                    let animated = ui.ctx().animate_value_with_time(
+                        ui.make_persistent_id(("onboarding_progress", self.onboarding.run_id)),
+                        fraction,
+                        0.35,
+                    );
+                    ui.add(egui::ProgressBar::new(animated).desired_width(PROGRESS_WIDTH));
                     ui.label(
                         RichText::new(format!("{remaining} to go"))
                             .small()
@@ -129,14 +151,21 @@ impl App {
                             );
                             if self.onboarding.url.trim().is_empty() {
                                 ui.add_space(8.0);
-                                let can_find = !game.busy && !game.finding_link;
+                                // No network search in demo mode: the button
+                                // is shown disabled so the layout matches.
+                                let can_find = !demo && !game.busy && !game.finding_link;
                                 let label = if game.finding_link {
                                     "Finding thread link..."
                                 } else {
                                     "Find thread link automatically"
                                 };
+                                let hover = if demo {
+                                    "Unavailable in the onboarding demo."
+                                } else {
+                                    "Search by name and fill in the URL."
+                                };
                                 if widgets::button(ui, p, icons::search(), label, false, can_find)
-                                    .on_hover_text("Search by name and fill in the URL.")
+                                    .on_hover_text(hover)
                                     .clicked()
                                 {
                                     action = Some(OnboardAction::FindLink);
@@ -183,10 +212,16 @@ impl App {
                     // Compact global exits: skip everything for good, or defer
                     // everything to the next launch. Details are in the tooltips.
                     ui.horizontal(|ui| {
-                        if widgets::button_text(ui, p, "Skip all", false, true)
-                            .on_hover_text("Skip all remaining games for good. Checks stay paused until a version is added in Details.")
-                            .clicked()
-                        {
+                        // Two-click: skipping *all* remaining games for good
+                        // is the bulk-permanent exit.
+                        if widgets::confirm_button_text(
+                            ui,
+                            p,
+                            "Skip all",
+                            "Click again to skip all",
+                            false,
+                            true,
+                        ) {
                             action = Some(OnboardAction::SkipAll);
                         }
                         ui.label(RichText::new("·").color(p.text_secondary));
@@ -218,9 +253,7 @@ impl App {
                             // Persist on the game too (shown under the form):
                             // the toast alone would fade before the user
                             // has necessarily fixed the field.
-                            if let Some(game) =
-                                self.library.games.iter_mut().find(|g| g.id == id)
-                            {
+                            if let Some(game) = self.onboarding_game_mut(id) {
                                 game.error = Some(message.into());
                             }
                             self.notify(Severity::Error, message);
@@ -228,22 +261,27 @@ impl App {
                         }
                     }
                 };
-                if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+                if let Some(game) = self.onboarding_game_mut(id) {
                     game.set_installed_version(version, true);
                     game.thread_url = url;
                     // The form validated, so any earlier form/check error
                     // for this game is moot.
                     game.error = None;
                 }
-                self.persist();
+                if !demo {
+                    self.persist();
+                }
                 self.onboarding.answered += 1;
                 self.onboarding.current = None;
             }
             Some(OnboardAction::Skip) => {
-                if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+                if let Some(game) = self.onboarding_game_mut(id) {
                     game.onboarding_skipped = true;
+                    game.error = None;
                 }
-                self.persist();
+                if !demo {
+                    self.persist();
+                }
                 self.onboarding.answered += 1;
                 self.onboarding.current = None;
             }
@@ -251,9 +289,18 @@ impl App {
                 self.find_thread_link(id, &game.name);
             }
             Some(OnboardAction::ConfirmLink) => {
-                // Accept the suggestion into the form (and the game, persisted
-                // now; the form's Confirm will save it again with the version).
-                if let Some(url) = self.accept_found_link(id) {
+                if demo {
+                    // No suggestions exist in demo mode (link search is
+                    // disabled); clearing the pending fields is all this
+                    // could ever mean there.
+                    if let Some(game) = self.onboarding_game_mut(id) {
+                        game.pending_thread_url = None;
+                        game.pending_thread_title = None;
+                    }
+                } else if let Some(url) = self.accept_found_link(id) {
+                    // Accept the suggestion into the form (and the game,
+                    // persisted now; the form's Confirm will save it again
+                    // with the version).
                     self.onboarding.url = url;
                     self.persist();
                 }
@@ -262,15 +309,25 @@ impl App {
                 self.reject_found_link(id);
             }
             Some(OnboardAction::SkipAll) => {
-                self.skip_remaining_onboarding();
-                self.onboarding.open = false;
+                if demo {
+                    let remaining = self.onboarding.queue(&self.library.games);
+                    for game in &mut self.onboarding.demo {
+                        if remaining.contains(&game.id) {
+                            game.onboarding_skipped = true;
+                            game.error = None;
+                        }
+                    }
+                } else {
+                    self.skip_remaining_onboarding();
+                }
+                self.onboarding.close();
                 self.onboarding.current = None;
             }
             Some(OnboardAction::Defer) => {
                 // Mark nothing: the remaining games stay unconfirmed and
                 // unskipped, so they are simply asked again at next launch —
                 // the same state closing the app window would leave behind.
-                self.onboarding.open = false;
+                self.onboarding.close();
                 self.onboarding.current = None;
             }
             None => {}

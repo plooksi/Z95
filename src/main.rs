@@ -12,6 +12,8 @@
 //! - `settings`, `theme`, `system`, `frame`, `widgets`, `icons` — persisted
 //!   settings, styling, OS integration and small UI primitives.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod f95;
 mod frame;
@@ -22,6 +24,9 @@ mod settings;
 mod system;
 mod theme;
 mod ui;
+mod webview;
+#[cfg(all(windows, target_env = "gnu", target_arch = "x86_64"))]
+mod webview2_loader;
 mod widgets;
 mod worker;
 
@@ -35,9 +40,18 @@ const MIN_WINDOW_W: f32 = 960.0;
 const MIN_WINDOW_H: f32 = 560.0;
 
 fn main() -> eframe::Result<()> {
+    // One instance per user profile: a second launch would share the
+    // same library/settings files and whole-file saves would silently
+    // overwrite each other (last writer wins, losing the other's edits).
+    // Held for the whole process; released by the OS on exit.
+    let Some(_instance_lock) = settings::acquire_single_instance() else {
+        eprintln!("z95: another Z95 instance is already running; not starting a second one");
+        return Ok(());
+    };
     let window = WindowState::load();
+    let (saved_w, saved_h) = window.sane_size();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([window.width.max(MIN_WINDOW_W), window.height.max(MIN_WINDOW_H)])
+        .with_inner_size([saved_w.max(MIN_WINDOW_W), saved_h.max(MIN_WINDOW_H)])
         .with_min_inner_size([MIN_WINDOW_W, MIN_WINDOW_H])
         .with_maximized(window.maximized)
         .with_title("Z95")
