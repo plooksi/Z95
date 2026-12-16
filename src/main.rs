@@ -12,6 +12,8 @@
 //! - `settings`, `theme`, `system`, `frame`, `widgets`, `icons` — persisted
 //!   settings, styling, OS integration and small UI primitives.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod f95;
 mod frame;

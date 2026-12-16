@@ -43,10 +43,17 @@ fn main() {
                 res.set_ar_path(&ar);
             }
         }
+        if target_env == "msvc" {
+            println!("cargo:rerun-if-env-changed=Z95_RC_DIR");
+            if let Ok(rc_dir) = std::env::var("Z95_RC_DIR") {
+                res.set_toolkit_path(&rc_dir);
+            }
+        }
+
         res.set_icon("assets/branding/z95.ico");
         res.set("ProductName", "Z95");
         res.set("FileDescription", "Z95 update checker");
-        res.set("OriginalFilename", "z95.exe");
+        res.set("OriginalFilename", "Z95.exe");
         if let Err(e) = res.compile() {
             panic!("failed to embed the Z95 icon: {e}");
         }

@@ -10,3 +10,5 @@ licenses.raw.json
 *.bak
 *.corrupt-*
 *.tmp-*
+# Don't distribute webviewer2loader.dll or other build requirement dlls.
+*.dll
