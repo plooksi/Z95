@@ -133,7 +133,7 @@ pub(crate) enum VerifyKind {
     /// A find-thread-link search for the game named by the session's game
     /// id, searched under this name (the details pane's typed name if there
     /// was one, else the saved name — mirroring the HTTP search).
-    Search { name: String },
+    Search { name: String, version: String },
 }
 
 /// A blocked operation waiting for its turn in the embedded browser (see
@@ -147,7 +147,11 @@ pub(crate) enum QueuedVerify {
     /// game's current URL when the session starts would silently
     /// retarget it if the user edited the address in between.
     Thread { id: u64, url: String },
-    Search { id: u64, name: String },
+    Search {
+        id: u64,
+        name: String,
+        version: String,
+    },
 }
 
 /// One in-flight browser verification (see `crate::webview`): the embedded
@@ -447,6 +451,7 @@ pub(crate) fn demo_onboarding_games() -> Vec<Game> {
         busy: false,
         finding_link: false,
         pending_search_name: None,
+        pending_search_version: None,
         pending_thread_url: None,
         pending_thread_title: None,
         error: None,
@@ -914,6 +919,7 @@ impl App {
             game.busy = false;
             game.finding_link = false;
             game.pending_search_name = None;
+            game.pending_search_version = None;
             game.error = Some("the background worker is no longer running — restart Z95 to check again".into());
         }
     }
@@ -1003,7 +1009,7 @@ impl App {
     /// explanation the user came in with. Inert without the WebView2
     /// Runtime, and in the onboarding demo (whose games are not real and
     /// whose link search is disabled).
-    pub(crate) fn start_search_verify(&mut self, id: u64, name: &str) {
+    pub(crate) fn start_search_verify(&mut self, id: u64, name: &str, version: &str) {
         if self.verify.is_some() || !self.webview2_available {
             return;
         }
@@ -1032,7 +1038,14 @@ impl App {
                 return;
             }
         };
-        self.begin_verify(id, url, VerifyKind::Search { name: name.to_string() });
+        self.begin_verify(
+            id,
+            url,
+            VerifyKind::Search {
+                name: name.to_string(),
+                version: version.trim().to_string(),
+            },
+        );
     }
 
     /// Queues a blocked operation for automatic resumption in the browser
@@ -1068,7 +1081,9 @@ impl App {
                 QueuedVerify::Thread { id, url } => {
                     self.start_verify_url(*id, url);
                 }
-                QueuedVerify::Search { id, name } => self.start_search_verify(*id, name),
+                QueuedVerify::Search { id, name, version } => {
+                    self.start_search_verify(*id, name, version)
+                }
             }
             if self.verify.is_some() {
                 break;
@@ -1245,7 +1260,7 @@ impl App {
     /// `poll_results`. The game stays `finding_link` throughout — submitted
     /// here, cleared by that result. A still-blocked or result-less page
     /// fails plainly on the game instead.
-    fn apply_browser_search(&mut self, id: u64, name: &str, html: &str) {
+    fn apply_browser_search(&mut self, id: u64, name: &str, version: &str, html: &str) {
         if f95::search_was_blocked(html) {
             self.fail_verify(
                 id,
@@ -1273,6 +1288,7 @@ impl App {
         if !self.submit_check(CheckKind::VerifyCandidates {
             id,
             name: name.to_string(),
+            version: version.to_string(),
             candidates,
         }) {
             self.fail_submit(id);
@@ -1386,8 +1402,8 @@ impl App {
                             Err(e) => self.fail_verify(session.game_id, e),
                         }
                     }
-                    VerifyKind::Search { name } => {
-                        self.apply_browser_search(session.game_id, name, &html);
+                    VerifyKind::Search { name, version } => {
+                        self.apply_browser_search(session.game_id, name, version, &html);
                     }
                 }
             }
@@ -1418,10 +1434,15 @@ impl App {
     }
 
     /// Searches for this game's F95Zone thread by name and, on a confident
-    /// match, fills in its thread URL (see `poll_results`). Returns false when
-    /// a search is already running for the game or it has no usable name.
-    pub(crate) fn find_thread_link(&mut self, id: u64, name: &str) -> bool {
+    /// match, fills in its thread URL (see `poll_results`). `version` is
+    /// the installed version as currently typed in the calling form (or
+    /// the saved one): a ranking signal for the finder, never a filter.
+    /// Returns false when a search is already running for the game or it
+    /// has no usable name.
+    pub(crate) fn find_thread_link(&mut self, id: u64, name: &str, version: &str) -> bool {
         let name = name.trim();
+        let version = version.trim();
+        let mut effective_version = version.to_string();
         {
             let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
                 return false;
@@ -1439,12 +1460,20 @@ impl App {
             // this search, `poll_results` resumes it in the browser under
             // the same name, automatically.
             game.pending_search_name = Some(name.to_string());
+            // Same for the version signal (see `pending_search_version`):
+            // an empty typed version falls back to the saved one, so the
+            // HTTP search and a browser resumption rank identically.
+            if version.is_empty() {
+                effective_version = game.installed_version.clone();
+            }
+            game.pending_search_version = Some(effective_version.clone());
             game.error = None;
         }
         self.auto_verify_suppressed = false;
         let sent = self.submit_check(CheckKind::FindThread {
             id,
             name: name.to_string(),
+            version: effective_version,
         });
         if !sent {
             self.fail_submit(id);
@@ -1802,7 +1831,10 @@ impl App {
             DetailAction::RejectLink => self.reject_found_link(id),
             DetailAction::FindLink => {
                 let name = self.detail_search_name(id);
-                self.find_thread_link(id, &name);
+                // The version as typed in the pane (unsaved edits count:
+                // that is the version the user says is installed).
+                let version = self.edit.version.clone();
+                self.find_thread_link(id, &name, &version);
             }
             DetailAction::Open => {
                 if let Some(game) = self.library.games.iter().find(|g| g.id == id) {
@@ -1919,6 +1951,7 @@ impl App {
                 game.busy = false;
                 game.finding_link = false;
                 game.pending_search_name = None;
+                game.pending_search_version = None;
                 game.error = Some(
                     "the background worker stopped — restart Z95 to check again".into(),
                 );
@@ -1957,6 +1990,7 @@ impl App {
             };
             let was_finding = game.finding_link;
             let search_name = game.pending_search_name.take();
+            let search_version = game.pending_search_version.take();
             game.busy = false;
             game.finding_link = false;
 
@@ -2005,6 +2039,8 @@ impl App {
                         escalations.push(QueuedVerify::Search {
                             id,
                             name: search_name.unwrap_or_else(|| game.name.clone()),
+                            version: search_version
+                                .unwrap_or_else(|| game.installed_version.clone()),
                         });
                     } else if !was_finding && f95::is_page_blocked_error(&e) {
                         escalations.push(QueuedVerify::Thread {
@@ -2529,7 +2565,7 @@ mod tests {
         // The browser-search entry point validates the name the same way
         // the HTTP search does, and likewise never opens a session (or
         // marks the game finding) without a window to create one in.
-        app.start_search_verify(1, "  ");
+        app.start_search_verify(1, "  ", "");
         assert!(app.verify.is_none());
         assert!(!app.library.games[0].finding_link);
         assert!(
@@ -2540,7 +2576,7 @@ mod tests {
             "{:?}",
             app.library.games[0].error
         );
-        app.start_search_verify(1, "Some Game");
+        app.start_search_verify(1, "Some Game", "v1.0");
         assert!(app.verify.is_none());
         assert!(!app.library.games[0].finding_link);
         assert!(
@@ -2604,7 +2640,7 @@ mod tests {
         };
 
         let results_html = r#"<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ff95zone.to%2Fthreads%2Fa-night-with-yoruichi.247448%2F&amp;rut=x">A Night With: Yoruichi [v1.0] [Naughty Narratives] - F95zone</a>"#;
-        app.apply_browser_search(1, "A Night With: Yoruichi", results_html);
+        app.apply_browser_search(1, "A Night With: Yoruichi", "v1.0", results_html);
         assert_eq!(app.pending, 1, "verification request submitted");
         assert!(app.library.games[0].finding_link);
         assert!(!app.library.games[0].busy);
@@ -2614,7 +2650,7 @@ mod tests {
         // blocked-search one the details/onboarding solve buttons key on.
         app.library.games[0].finding_link = false;
         app.pending = 0;
-        app.apply_browser_search(1, "A Night With: Yoruichi", "<div class=\"anomaly-modal\">x</div>");
+        app.apply_browser_search(1, "A Night With: Yoruichi", "", "<div class=\"anomaly-modal\">x</div>");
         assert_eq!(app.pending, 0);
         assert!(!app.library.games[0].finding_link);
         assert!(
@@ -2682,6 +2718,7 @@ mod tests {
         app.enqueue_verify(QueuedVerify::Search {
             id: 1,
             name: "game1".into(),
+            version: String::new(),
         });
         assert_eq!(app.verify_queue.len(), 2, "duplicate thread verify dropped");
 

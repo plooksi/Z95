@@ -286,7 +286,10 @@ impl App {
                 self.onboarding.current = None;
             }
             Some(OnboardAction::FindLink) => {
-                self.find_thread_link(id, &game.name);
+                // The version *as typed in the form* (it defaults to the
+                // folder-guessed one): the finder's version signal.
+                let version = self.onboarding.version.clone();
+                self.find_thread_link(id, &game.name, &version);
             }
             Some(OnboardAction::ConfirmLink) => {
                 if demo {

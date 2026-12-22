@@ -68,6 +68,13 @@ pub struct Game {
     /// under exactly the same name. Runtime-only.
     #[serde(skip)]
     pub pending_search_name: Option<String>,
+    /// The installed version an in-flight thread-link search was
+    /// submitted with (the onboarding/details form's typed version may
+    /// differ from the saved one), so a search DuckDuckGo blocks can be
+    /// resumed in the embedded browser with the same version signal
+    /// available for ranking. Runtime-only, like `pending_search_name`.
+    #[serde(skip)]
+    pub pending_search_version: Option<String>,
     /// A thread-link suggestion from the finder, waiting for the user to
     /// confirm it is really this game's thread before it is stored (matching
     /// is generous, so a suggestion can be wrong). Runtime-only.
@@ -217,7 +224,9 @@ pub struct Library {
     #[serde(default)]
     pub next_game_id: u64,
     /// Folders the user asked us to watch. Each immediate subfolder that
-    /// looks like a game (see `looks_like_game`) becomes a game entry.
+    /// looks like a game (see `looks_like_game`) becomes a game entry; a
+    /// wrapper holding only readmes/updaters next to the actual game
+    /// folder resolves to that nested folder (see `nested_game_folders`).
     #[serde(default)]
     pub folders: Vec<PathBuf>,
     /// Game folders the user explicitly forgot, so they are not re-added on rescan.
@@ -548,10 +557,15 @@ impl Library {
                 }
                 // Path-only decisions (see `forget_game`): a shared
                 // creation second must never mark a neighbour decided.
-                let decided = self.games.iter().any(|g| paths_equal(&g.folder, &path))
-                    || path_list_contains(&self.ignored, &path)
+                // A wrapper around an already-tracked nested game, or
+                // around a nested folder that itself looks like a game
+                // (admitted on the next scan), is decided too — offering
+                // it here would re-offer a game already in the library.
+                let decided = self.games.iter().any(|g| {
+                    paths_equal(&g.folder, &path) || g.folder.starts_with(&path)
+                }) || path_list_contains(&self.ignored, &path)
                     || path_list_contains(&self.forced, &path);
-                if !decided && !looks_like_game(&path) {
+                if !decided && !looks_like_game(&path) && nested_game_folders(&path).is_empty() {
                     skipped.push(path);
                 }
             }
@@ -599,8 +613,12 @@ impl Library {
     ///   Its entry is updated, not duplicated.
     /// - Any other new subfolder that looks like a game becomes a new game
     ///   (see `looks_like_game`); one that doesn't is skipped and reported
-    ///   once, not silently dropped. Games already in the library are kept
-    ///   regardless — only admission of new folders is gated.
+    ///   once, not silently dropped. A subfolder that is not itself a game
+    ///   but contains exactly the nested shape of one (update files at its
+    ///   root, the game below) resolves to the nested folder — several
+    ///   nested games become several entries, never one at the wrapper.
+    ///   Games already in the library are kept regardless — only admission
+    ///   of new folders is gated.
     /// - A game whose folder can't be found at all (neither at its old path nor under
     ///   a new name) is removed from the library. It is not added to the ignored list,
     ///   so if the folder comes back it is simply scanned as a new game again.
@@ -631,13 +649,35 @@ impl Library {
                 if !path.is_dir() {
                     continue;
                 }
-                let created = created_secs(&path);
                 // Path-only forgetting (see `forget_game`): a shared
                 // creation second must never exile a neighbour folder.
-                let forgotten = path_list_contains(&self.ignored, &path);
-                if !forgotten {
-                    found.push((path, created));
+                if path_list_contains(&self.ignored, &path) {
+                    continue;
                 }
+                // A wrapper folder that is not itself a game (only
+                // readmes/update files at its root, the game nested
+                // below) resolves to the nested game folder(s) instead
+                // of being skipped: exactly the shapes
+                // "Little Braver\LittleBraver\Game.exe" and
+                // "Fallen Sword Princess Celicia\game_data\Game.exe".
+                // Several nested games under one wrapper are admitted
+                // as separate entries — never as one game at the
+                // wrapper. Forced folders keep wrapper identity (the
+                // user explicitly confirmed that folder), as do folders
+                // that look like games themselves (their subfolders are
+                // content, not more games).
+                if !path_list_contains(&self.forced, &path) && !looks_like_game(&path) {
+                    let nested = nested_game_folders(&path);
+                    if !nested.is_empty() {
+                        for cand in nested {
+                            if !path_list_contains(&self.ignored, &cand) {
+                                found.push((cand.clone(), created_secs(&cand)));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                found.push((path.clone(), created_secs(&path)));
             }
         }
         report.unreachable_roots = unreadable_roots
@@ -673,6 +713,59 @@ impl Library {
                 if game.observe_folder() {
                     report.updated.push(game.name.clone());
                 }
+            }
+        }
+
+        // 1b. A game still recorded at its wrapper folder, whose actual
+        // folder the scan now resolves *inside* that wrapper (admitted
+        // there before nested resolution existed, or forced there, and
+        // the wrapper itself no longer looks like a game): move the
+        // entry down to the resolved folder, keeping its metadata. Only
+        // the unambiguous 1:1 case (one unclaimed descendant, no other
+        // unmatched game claiming it) migrates; several descendants
+        // stay ambiguous and step 4's containment guard keeps the
+        // wrapper entry from being duplicated by them.
+        for gi in 0..self.games.len() {
+            if matched[gi] {
+                continue;
+            }
+            let old_folder = self.games[gi].folder.clone();
+            let descendants: Vec<usize> = found
+                .iter()
+                .enumerate()
+                .filter(|(fi, (p, _))| {
+                    !claimed[*fi] && p.starts_with(&old_folder) && !paths_equal(p, &old_folder)
+                })
+                .map(|(fi, _)| fi)
+                .collect();
+            if descendants.len() != 1 {
+                continue;
+            }
+            let fi = descendants[0];
+            let claimed_elsewhere = self.games.iter().enumerate().any(|(oj, other)| {
+                oj != gi
+                    && !matched[oj]
+                    && found[fi].0.starts_with(&other.folder)
+                    && !paths_equal(&found[fi].0, &other.folder)
+            });
+            if claimed_elsewhere {
+                continue;
+            }
+            let (old_name, _) = display_name_version(&old_folder, &self.folders, false);
+            let (new_name, new_version) = display_name_version(&found[fi].0, &self.folders, false);
+            let game = &mut self.games[gi];
+            if game.name == old_name {
+                game.name = new_name;
+            }
+            if !game.version_confirmed {
+                game.installed_version = new_version;
+            }
+            game.created = found[fi].1.or(game.created);
+            game.folder = found[fi].0.clone();
+            claimed[fi] = true;
+            matched[gi] = true;
+            if game.observe_folder() {
+                report.updated.push(game.name.clone());
             }
         }
 
@@ -764,20 +857,42 @@ impl Library {
 
             claimed[fi] = true;
             let new_path = found[fi].0.clone();
-            let old_name = folder_name(&game.folder);
-            let new_name = folder_name(&new_path);
-            let (old_parsed, _) = parse_folder_name(&old_name);
-            let (new_parsed, new_version) = parse_folder_name(&new_name);
+            // Display identity follows the *organising* folder (the
+            // wrapper for nested games), so renaming the wrapper —
+            // leaf folder unchanged — still renames the game.
+            let old_display_path = top_level_ancestor(&game.folder, &self.folders)
+                .unwrap_or_else(|| game.folder.clone());
+            let new_display_path =
+                top_level_ancestor(&new_path, &self.folders).unwrap_or_else(|| new_path.clone());
+            // "One of many" for the new path: how many found folders
+            // share its top-level ancestor (sibling nested games under
+            // one pack wrapper). The old display name is matched
+            // leniently — wrapper-derived or leaf-derived — because
+            // which rule named the game when it was admitted depends on
+            // that scan's grouping; either way, a user-given name
+            // (matching neither) is left alone.
+            let new_top = top_level_ancestor(&new_path, &self.folders);
+            let leaf_is_one_of_many = found
+                .iter()
+                .filter(|(p, _)| top_level_ancestor(p, &self.folders) == new_top)
+                .count()
+                > 1;
+            let (old_parsed, _) = display_name_version(&game.folder, &self.folders, false);
+            let (old_leaf_parsed, _) = parse_folder_name(&folder_name(&game.folder));
+            let (new_parsed, new_version) =
+                display_name_version(&new_path, &self.folders, leaf_is_one_of_many);
 
             // Follow the folder name unless the user has given the game its own name.
-            if game.name == old_parsed {
+            if game.name == old_parsed || game.name == old_leaf_parsed {
                 game.name = new_parsed;
             }
             // Re-read the version from the new name unless the user has confirmed it.
             if !game.version_confirmed {
-                game.installed_version = new_version.unwrap_or_default();
+                game.installed_version = new_version;
             }
-            report.renamed.push((old_name, new_name));
+            report
+                .renamed
+                .push((folder_name(&old_display_path), folder_name(&new_display_path)));
             game.folder = new_path;
             matched[gi] = true;
             // A folder replaced wholesale under a new name is both a
@@ -821,6 +936,17 @@ impl Library {
         //    are kept whatever their contents now look like, and a folder
         //    the user forced (confirmed as a game in the skipped-folders
         //    panel) is admitted regardless of detection.
+        // How many found folders share each top-level ancestor: more
+        // than one nested folder under a wrapper means a pack, whose
+        // games take their names from their own leaves (see
+        // `display_name_version`).
+        let mut top_counts: std::collections::HashMap<Option<PathBuf>, usize> =
+            std::collections::HashMap::new();
+        for (p, _) in &found {
+            *top_counts
+                .entry(top_level_ancestor(p, &self.folders))
+                .or_default() += 1;
+        }
         for (fi, (path, created)) in found.iter().enumerate() {
             if claimed[fi] {
                 continue;
@@ -833,8 +959,24 @@ impl Library {
                 }
                 continue;
             }
+            // Containment guard: a candidate inside (or containing) an
+            // already-kept game folder is part of that game, not a new
+            // one — e.g. a wrapper kept ambiguously in step 1b while
+            // its nested games also surface here, or a wrapper that
+            // started looking like a game around an already-tracked
+            // nested folder. Sibling nested games contain neither.
+            if self.games.iter().any(|g| {
+                (path.starts_with(&g.folder) || g.folder.starts_with(path))
+                    && !paths_equal(path, &g.folder)
+            }) {
+                continue;
+            }
             self.skipped_reported.retain(|p| p != path);
-            let (name, version) = parse_folder_name(&folder_name(path));
+            let leaf_is_one_of_many = top_level_ancestor(path, &self.folders).is_some_and(|t| {
+                !paths_equal(&t, path)
+                    && top_counts.get(&Some(t)).copied().unwrap_or(0) > 1
+            });
+            let (name, version) = display_name_version(path, &self.folders, leaf_is_one_of_many);
             let fingerprint = folder_fingerprint(path);
             let id = self.next_id();
             self.games.push(Game {
@@ -844,7 +986,7 @@ impl Library {
                 created: *created,
                 thread_url: String::new(),
                 thread_title: String::new(),
-                installed_version: version.unwrap_or_default(),
+                installed_version: version,
                 latest_version: None,
                 last_checked: None,
                 version_confirmed: false,
@@ -854,6 +996,7 @@ impl Library {
                 busy: false,
                 finding_link: false,
                 pending_search_name: None,
+                pending_search_version: None,
                 pending_thread_url: None,
                 pending_thread_title: None,
                 error: None,
@@ -864,6 +1007,164 @@ impl Library {
         self.games.sort_by_key(|g| g.name.to_lowercase());
         report
     }
+}
+
+/// How deep below a wrapper folder the scan looks for the actual game
+/// folder (edges from the wrapper: its child is depth 1). Download
+/// wrappers nest the game one or two levels down ("Game\game_data\…",
+/// "Game\extracted\PC\…"); deeper than this, a "game-like" folder is
+/// far more likely to be bundled content than the library entry.
+const NESTED_GAME_MAX_DEPTH: usize = 3;
+/// Directory-read budget per wrapper folder (see above): bounds the
+/// worst case on a pathological wrapper tree so scans stay cheap.
+const NESTED_GAME_MAX_DIRS: usize = 256;
+
+/// Subfolders of `top` (within `NESTED_GAME_MAX_DEPTH`) that themselves
+/// look like games, for wrappers whose root holds only update files /
+/// readmes next to the real game folder. Descent stops at a game-like
+/// folder (its own subfolders are game content, not sibling games) and
+/// never enters content/auxiliary trees (`data`, `mods`, updater
+/// folders, …). Sorted for a deterministic admission order.
+fn nested_game_folders(top: &Path) -> Vec<PathBuf> {
+    fn skip_dir(name: &str) -> bool {
+        name.starts_with('.')
+            || matches!(
+                name,
+                "data"
+                    | "js"
+                    | "www"
+                    | "assets"
+                    | "audio"
+                    | "images"
+                    | "video"
+                    | "lib"
+                    | "game"
+                    | "mods"
+                    | "mod"
+                    | "dlc"
+                    | "patch"
+                    | "patches"
+                    | "gameupdate"
+                    | "system volume information"
+                    | "$recycle.bin"
+            )
+    }
+
+    let mut found = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(top.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth >= NESTED_GAME_MAX_DEPTH || visited >= NESTED_GAME_MAX_DIRS {
+            continue;
+        }
+        visited += 1;
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if skip_dir(&name) {
+                continue;
+            }
+            if looks_like_game(&path) {
+                found.push(path);
+            } else {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The direct-child ancestor of `path` under a watched root — the
+/// folder the user organised: for `Games\Little Braver\LittleBraver`
+/// under watched root `Games` that is `Games\Little Braver`. `None`
+/// when `path` is not under any listed root (e.g. a stale path whose
+/// root was itself renamed/removed).
+fn top_level_ancestor(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    for root in roots {
+        if let Ok(rest) = path.strip_prefix(root)
+            && let Some(first) = rest.components().next()
+        {
+            return Some(root.join(first.as_os_str()));
+        }
+    }
+    None
+}
+
+/// Whether a parsed folder name is too generic to identify a game:
+/// platform/content folder names and collection wrappers ("Games",
+/// "game_data", "PC", …), compared on alphanumeric content only so
+/// "Game_Data"/"game-data" read the same as "game_data".
+fn is_generic_folder_name(name: &str) -> bool {
+    let canon: String = name
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    matches!(
+        canon.as_str(),
+        ""
+            | "game"
+            | "games"
+            | "mygames"
+            | "gamepc"
+            | "pcgame"
+            | "pc"
+            | "windows"
+            | "win"
+            | "gamedata"
+            | "data"
+            | "collection"
+            | "downloads"
+            | "download"
+            | "newfolder"
+            | "untitled"
+            | "extracted"
+            | "extract"
+            | "output"
+            | "misc"
+            | "other"
+            | "others"
+            | "stuff"
+            | "build"
+            | "release"
+            | "debug"
+    )
+}
+
+/// Display name + guessed installed version for a (possibly nested)
+/// game folder, derived from folder names. For a folder resolved
+/// inside a wrapper, the wrapper's name usually identifies the game
+/// better than the leaf ("Fallen Sword Princess Celicia" over
+/// "game_data"; "Little Braver" over the concatenated "LittleBraver"),
+/// so it wins unless it is itself generic ("Games") or the leaf is one
+/// of several nested games under the same wrapper
+/// (`leaf_is_one_of_many`: a pack folder cannot name all its games —
+/// each leaf ("Game One", "Game Two" under "Pack") names its own. The
+/// version prefers the leaf's (closest to the executable), falling
+/// back to the wrapper's ("Some Game v1.2\PC\…").
+fn display_name_version(path: &Path, roots: &[PathBuf], leaf_is_one_of_many: bool) -> (String, String) {
+    let (leaf_name, leaf_version) = parse_folder_name(&folder_name(path));
+    let Some(top) = top_level_ancestor(path, roots).filter(|t| !paths_equal(t, path)) else {
+        return (leaf_name, leaf_version.unwrap_or_default());
+    };
+    let (top_name, top_version) = parse_folder_name(&folder_name(&top));
+    let leaf_generic = is_generic_folder_name(&leaf_name);
+    let name = if !leaf_generic
+        && (leaf_is_one_of_many || is_generic_folder_name(&top_name))
+    {
+        leaf_name
+    } else {
+        top_name
+    };
+    let version = leaf_version.or(top_version).unwrap_or_default();
+    (name, version)
 }
 
 /// Whether a folder looks like it holds a game, as opposed to tools,
@@ -1436,6 +1737,7 @@ pub(crate) fn test_game(id: u64, confirmed: bool, skipped: bool) -> Game {
         busy: false,
         finding_link: false,
         pending_search_name: None,
+        pending_search_version: None,
         pending_thread_url: None,
         pending_thread_title: None,
         error: None,
@@ -1627,6 +1929,155 @@ mod tests {
         game.version_confirmed = true;
         assert!(!game.fetch_paused());
         assert!(!game.status_text().contains("paused"));
+    }
+
+    /// A watched root emptied of `TempWatched`'s default game, ready for
+    /// a custom folder shape.
+    fn empty_watched(test: &str) -> TempWatched {
+        let temp = TempWatched::new(test);
+        fs::remove_dir_all(&temp.game).unwrap();
+        temp
+    }
+
+    fn exe(path: &PathBuf) {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("Game.exe"), "").unwrap();
+    }
+
+    #[test]
+    fn game_nested_in_a_wrapper_folder_is_admitted_at_the_inner_folder() {
+        // The reported shapes: only readmes/updaters at the wrapper
+        // root, the actual game one level down.
+        let temp = empty_watched("nested-wrapper");
+        let inner = temp.root.join("Little Braver").join("LittleBraver");
+        exe(&inner);
+        fs::write(temp.root.join("Little Braver").join("GettingStarted.txt"), "").unwrap();
+        let hints = temp.root.join("Little Braver").join("Strategy Hints");
+        fs::create_dir_all(&hints).unwrap();
+        fs::write(hints.join("hints.txt"), "").unwrap();
+
+        let game_data = temp
+            .root
+            .join("Fallen Sword Princess Celicia")
+            .join("game_data");
+        exe(&game_data);
+        fs::write(game_data.join("package.json"), "{}").unwrap();
+        let updater = temp.root.join("Fallen Sword Princess Celicia").join("gameupdate");
+        fs::create_dir_all(&updater).unwrap();
+        fs::write(updater.join("patch.ps1"), "").unwrap();
+
+        // A generic leaf under a versioned wrapper keeps the wrapper's
+        // name *and* version; a concatenated leaf spelling of the
+        // wrapper name ("LittleBraver") must not replace the spaced one.
+        let pc = temp.root.join("Some Game v1.2").join("PC");
+        exe(&pc);
+        // A generic wrapper ("Games") names the game from its leaf.
+        exe(&temp.root.join("Games").join("Real Game-v2.0"));
+
+        let library = temp.library();
+        assert_eq!(library.games.len(), 4, "{:?}", library.games.iter().map(|g| &g.folder).collect::<Vec<_>>());
+
+        let by_folder = |suffix: &str| {
+            library
+                .games
+                .iter()
+                .find(|g| g.folder.ends_with(suffix))
+                .unwrap_or_else(|| panic!("no game folder ending {suffix}"))
+        };
+        let little = by_folder("LittleBraver");
+        assert_eq!(little.name, "Little Braver");
+        assert!(!little.folder_fingerprint.is_empty());
+
+        let fallen = by_folder("game_data");
+        assert_eq!(fallen.name, "Fallen Sword Princess Celicia");
+
+        let some = by_folder("PC");
+        assert_eq!(some.name, "Some Game");
+        assert_eq!(some.installed_version, "v1.2");
+
+        let real = by_folder("Real Game-v2.0");
+        assert_eq!(real.name, "Real Game");
+        assert_eq!(real.installed_version, "v2.0");
+    }
+
+    #[test]
+    fn multiple_nested_games_are_separate_entries_not_one_wrapper() {
+        let temp = empty_watched("nested-multi");
+        exe(&temp.root.join("Pack").join("Game One"));
+        exe(&temp.root.join("Pack").join("Game Two"));
+        // Two levels down still resolves.
+        exe(&temp
+            .root
+            .join("Deep Game")
+            .join("extracted")
+            .join("pc"));
+
+        let library = temp.library();
+        let names: Vec<&str> = library.games.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["Deep Game", "Game One", "Game Two"]);
+        assert!(
+            library.games.iter().all(|g| g.folder != temp.root.join("Pack")),
+            "the wrapper must never become a game itself"
+        );
+    }
+
+    #[test]
+    fn game_at_top_level_does_not_descend_for_more_games() {
+        let temp = empty_watched("nested-top");
+        let top = temp.root.join("Top Game");
+        exe(&top);
+        exe(&top.join("Bonus"));
+
+        let library = temp.library();
+        assert_eq!(library.games.len(), 1);
+        assert_eq!(library.games[0].folder, top);
+    }
+
+    #[test]
+    fn wrapper_game_migrates_to_its_nested_folder_keeping_metadata() {
+        // Admitted at the wrapper while the exe still sat at its root;
+        // restructuring the download deeper must move the same entry,
+        // not duplicate it.
+        let temp = empty_watched("nested-migrate");
+        let top = temp.root.join("Game One");
+        exe(&top);
+        let mut library = temp.library();
+        assert_eq!(library.games.len(), 1);
+        let id = library.games[0].id;
+        library.games[0].thread_url = "https://f95zone.to/threads/game-one.42/".into();
+        library.games[0].set_installed_version("v3.3".into(), true);
+
+        fs::remove_file(top.join("Game.exe")).unwrap();
+        let inner = top.join("inner");
+        exe(&inner);
+        let report = library.scan();
+
+        assert_eq!(library.games.len(), 1);
+        assert_eq!(library.games[0].id, id);
+        assert_eq!(library.games[0].folder, inner);
+        assert_eq!(library.games[0].thread_url, "https://f95zone.to/threads/game-one.42/");
+        assert_eq!(library.games[0].installed_version, "v3.3");
+        assert!(report.removed.is_empty());
+    }
+
+    #[test]
+    fn skipped_folders_excludes_wrappers_around_nested_games() {
+        let temp = empty_watched("nested-skipped");
+        exe(&temp.root.join("Wrapped").join("inner"));
+        let docs = temp.root.join("Just Docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("readme.txt"), "").unwrap();
+
+        let library = Library {
+            folders: vec![temp.root.clone()],
+            ..Library::default()
+        };
+        let skipped = library.skipped_folders();
+        assert!(skipped.contains(&docs), "a plain docs folder is still offered");
+        assert!(
+            !skipped.contains(&temp.root.join("Wrapped")),
+            "a wrapper around a nested game is decided, not skipped"
+        );
     }
 
     #[test]

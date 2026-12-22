@@ -37,10 +37,19 @@
 # GNU, so the process died with STATUS_DLL_NOT_FOUND before `main` on
 # any machine without the DLL next to the exe. The definitions in
 # `src/webview2_loader.rs` replace that import with a runtime load (see
-# that module). This file must stay scoped to the GNU target: the flags
-# above are meaningless (and partly rejected) for MSVC or non-Windows
-# builds, and a global `build.target` is deliberately *not* set so plain
-# `cargo build` keeps using the host toolchain.
+# that module).
+#
+# The MSVC target below gets the same treatment in miniature: its
+# default dynamic CRT makes the exe import `VCRUNTIME140.dll` (and
+# `VCRUNTIME140_1.dll` via C++ deps), which a clean Windows install
+# does not provide — only the VC++ redistributable does.
+# `+crt-static` links the CRT statically (/MT) — verified imports of
+# the resulting exe are Windows system DLLs only. No GCC-style
+# link args are needed (or accepted) there; `build.rs`'s hard-coded
+# GNU link args are likewise GNU-only.
+#
+# A global `build.target` is deliberately *not* set in either case, so
+# plain `cargo build` keeps using the host toolchain.
 
 [target.x86_64-pc-windows-gnu]
 rustflags = [
@@ -51,4 +60,13 @@ rustflags = [
     "-C", "link-arg=-static-libstdc++",
     "-C", "link-arg=-Wl,--major-subsystem-version=6",
     "-C", "link-arg=-Wl,--minor-subsystem-version=0",
+]
+
+# MSVC (primary release target): static CRT only — see the header notes.
+# No `-static`/`-Wl,...` arguments: those are GCC-driver flags that
+# link.exe rejects. Baseline CPU is pinned for the same reason as GNU.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "target-cpu=x86-64",
 ]

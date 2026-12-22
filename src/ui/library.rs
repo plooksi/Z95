@@ -458,14 +458,14 @@ impl App {
             self.check_game(id);
         }
         if let Some(id) = find_link {
-            let name = self
+            let (name, version) = self
                 .library
                 .games
                 .iter()
                 .find(|g| g.id == id)
-                .map(|g| g.name.clone())
+                .map(|g| (g.name.clone(), g.installed_version.clone()))
                 .unwrap_or_default();
-            self.find_thread_link(id, &name);
+            self.find_thread_link(id, &name, &version);
         }
         if let Some(id) = open_page {
             self.open_game_page(id);

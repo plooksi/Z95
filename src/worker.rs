@@ -23,8 +23,15 @@ pub enum CheckKind {
     /// untracked games fall back to their thread page, and one response is
     /// emitted per game as its result is known.
     Threads { threads: Vec<(u64, String)> },
-    /// Search for a game's F95Zone thread by name (the game has no URL yet).
-    FindThread { id: u64, name: String },
+    /// Search for a game's F95Zone thread by name (the game has no URL
+    /// yet). `version` is the installed version as typed/guessed at
+    /// submit time: a ranking signal only (a thread whose bracketed
+    /// version matches it beats an otherwise-equal sequel/other thread).
+    FindThread {
+        id: u64,
+        name: String,
+        version: String,
+    },
     /// Verify already-found search candidates for a game (read from the
     /// embedded browser after the user passed DuckDuckGo's bot check —
     /// see `crate::webview`): the same fetch-and-check `FindThread` ends
@@ -32,6 +39,7 @@ pub enum CheckKind {
     VerifyCandidates {
         id: u64,
         name: String,
+        version: String,
         candidates: Vec<ThreadCandidate>,
     },
 }
@@ -143,7 +151,7 @@ impl Worker {
                                     sent
                                 }
                             },
-                            CheckKind::FindThread { id, name } => {
+                            CheckKind::FindThread { id, name, version } => {
                                 // The search runs on the search client;
                                 // candidate verification fetches F95Zone
                                 // pages and must use the thread client
@@ -151,7 +159,7 @@ impl Worker {
                                 // `f95::fetch_thread_link`.
                                 let result = match (&search_client, &thread_client) {
                                     (Ok(search), Ok(thread)) => {
-                                        f95::fetch_thread_link(search, thread, &name, &pace)
+                                        f95::fetch_thread_link(search, thread, &name, &version, &pace)
                                             .map(CheckOutcome::FoundThread)
                                     }
                                     (Err(e), _) | (_, Err(e)) => Err(e.clone()),
@@ -161,6 +169,7 @@ impl Worker {
                             CheckKind::VerifyCandidates {
                                 id,
                                 name,
+                                version,
                                 candidates,
                             } => {
                                 // Verifying fetches F95Zone thread pages (and the
@@ -171,6 +180,7 @@ impl Worker {
                                     Ok(c) => f95::verify_thread_candidates(
                                         c,
                                         &name,
+                                        &version,
                                         &candidates,
                                         &pace,
                                     )

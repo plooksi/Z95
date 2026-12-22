@@ -57,6 +57,26 @@ fn main() {
         if let Err(e) = res.compile() {
             panic!("failed to embed the Z95 icon: {e}");
         }
+        if target_env == "gnu" {
+            // `winres` hands GNU ld the resource as a static archive
+            // (`-lresource`), but that archive member defines no
+            // symbols — it is pure `.rsrc` data — so ld's archive
+            // search discards it and the exe silently ships with no
+            // icon/version resources at all. Force the member in by
+            // naming the archive inside a `--whole-archive` group
+            // (single `-Wl,...` arg, so the grouping survives the
+            // flag's position at the end of the link line); the later
+            // `-lresource` search then finds its (symbol-less) member
+            // already included and does not pull it twice. The MSVC
+            // linker includes resources from libraries unconditionally,
+            // so it needs no such treatment.
+            let out_dir = std::env::var("OUT_DIR").unwrap_or_default();
+            if !out_dir.is_empty() {
+                let archive = format!("{}/libresource.a", out_dir.replace('\\', "/"));
+                println!("cargo:rustc-link-arg=-Wl,--whole-archive,{archive}");
+                println!("cargo:rustc-link-arg=-Wl,--no-whole-archive");
+            }
+        }
     }
 }
 
