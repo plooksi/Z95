@@ -12,7 +12,14 @@
 //! - `settings`, `theme`, `system`, `frame`, `widgets`, `icons` — persisted
 //!   settings, styling, OS integration and small UI primitives.
 
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+// GUI subsystem on Windows in every profile: this is a desktop app with
+// no console UI, and a console-subsystem exe opens a terminal window
+// next to the app (the `not(debug_assertions)` scoping a previous
+// change used still left debug-profile exes — e.g. IDE run configs —
+// doing exactly that). Errors are surfaced in the UI (toasts, per-game
+// error text), so nothing user-facing is lost; `eprintln!` diagnostics
+// simply go nowhere on Windows (visible again under a debugger).
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod f95;
@@ -25,8 +32,6 @@ mod system;
 mod theme;
 mod ui;
 mod webview;
-#[cfg(all(windows, target_env = "gnu", target_arch = "x86_64"))]
-mod webview2_loader;
 mod widgets;
 mod worker;
 

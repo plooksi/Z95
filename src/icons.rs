@@ -16,6 +16,12 @@ pub fn folder_add() -> ImageSource<'static> {
     egui::include_image!("../assets/icons/folder_add.svg")
 }
 
+/// Bookmark ribbon: the watch-list (tracked-but-not-installed games) in
+/// the sidebar.
+pub fn bookmark() -> ImageSource<'static> {
+    egui::include_image!("../assets/icons/bookmark.svg")
+}
+
 pub fn arrow_clockwise() -> ImageSource<'static> {
     egui::include_image!("../assets/icons/arrow_clockwise.svg")
 }

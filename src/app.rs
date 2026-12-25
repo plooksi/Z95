@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32};
 
-use crate::model::{counted, display_version, now_unix, Game, Library, ScanReport};
+use crate::model::{counted, display_version, now_unix, Checkable, Game, Library, ScanReport};
 use crate::settings::{Settings, ThemeChoice, WindowState};
 use crate::theme::{self, Mode};
 use crate::webview::BrowserView;
@@ -133,7 +133,7 @@ pub(crate) enum VerifyKind {
     /// A find-thread-link search for the game named by the session's game
     /// id, searched under this name (the details pane's typed name if there
     /// was one, else the saved name — mirroring the HTTP search).
-    Search { name: String },
+    Search { name: String, version: String },
 }
 
 /// A blocked operation waiting for its turn in the embedded browser (see
@@ -147,7 +147,11 @@ pub(crate) enum QueuedVerify {
     /// game's current URL when the session starts would silently
     /// retarget it if the user edited the address in between.
     Thread { id: u64, url: String },
-    Search { id: u64, name: String },
+    Search {
+        id: u64,
+        name: String,
+        version: String,
+    },
 }
 
 /// One in-flight browser verification (see `crate::webview`): the embedded
@@ -312,6 +316,22 @@ pub(crate) struct App {
     /// None means "All games".
     pub(crate) selected_folder: Option<PathBuf>,
     pub(crate) selected: Option<u64>,
+    /// Whether the central pane shows the tracked-games tab (the list
+    /// of non-installed games) instead of the installed library.
+    /// Mutually exclusive with the installed-game selection in effect:
+    /// selecting an installed game (or a folder filter, or Settings)
+    /// leaves the tab; opening the tab clears the installed selection.
+    pub(crate) show_tracked: bool,
+    /// The watch-list entry selected *within* the tracked tab (its
+    /// details pane on the right), if any. Mutually exclusive with
+    /// `selected`: an installed game and a tracked entry are never
+    /// both selected (selecting either kind clears the other).
+    pub(crate) selected_tracked: Option<u64>,
+    /// Whether the tracked tab's "track a game" form is open, and its
+    /// field buffers (kept across frames like the details pane's edits).
+    pub(crate) watch_add_open: bool,
+    pub(crate) watch_add_name: String,
+    pub(crate) watch_add_url: String,
     pub(crate) edit: EditBuffers,
     pub(crate) search: String,
     pub(crate) toast: Option<ToastState>,
@@ -447,6 +467,7 @@ pub(crate) fn demo_onboarding_games() -> Vec<Game> {
         busy: false,
         finding_link: false,
         pending_search_name: None,
+        pending_search_version: None,
         pending_thread_url: None,
         pending_thread_title: None,
         error: None,
@@ -513,6 +534,11 @@ impl App {
             licenses: LicensesState::default(),
             settings_open: false,
             selected_folder: None,
+            show_tracked: false,
+            selected_tracked: None,
+            watch_add_open: false,
+            watch_add_name: String::new(),
+            watch_add_url: String::new(),
             selected: None,
             edit: EditBuffers::default(),
             search: String::new(),
@@ -562,6 +588,11 @@ impl App {
             licenses: LicensesState::default(),
             settings_open: false,
             selected_folder: None,
+            show_tracked: false,
+            selected_tracked: None,
+            watch_add_open: false,
+            watch_add_name: String::new(),
+            watch_add_url: String::new(),
             selected: None,
             edit: EditBuffers::default(),
             search: String::new(),
@@ -774,6 +805,12 @@ impl App {
             && !self.library.games.iter().any(|g| g.id == id) {
                 self.selected = None;
             }
+        // Same for a tracked entry (promoted/removed elsewhere this
+        // session): its page must not outlive it.
+        if let Some(id) = self.selected_tracked
+            && !self.library.watchlist.iter().any(|g| g.id == id) {
+                self.selected_tracked = None;
+            }
 
         if report.changed() {
             let mut parts: Vec<String> = report
@@ -880,12 +917,250 @@ impl App {
         }
     }
 
+    /// The entry (installed game or watch-list entry) with this id, for
+    /// the shared check/search plumbing. Ids are unique across both
+    /// lists (see `Library::next_id`).
+    fn checkable_mut(&mut self, id: u64) -> Option<&mut (dyn Checkable + '_)> {
+        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+            return Some(game);
+        }
+        self.library
+            .watchlist
+            .iter_mut()
+            .find(|g| g.id == id)
+            .map(|g| g as &mut dyn Checkable)
+    }
+
+    fn checkable(&self, id: u64) -> Option<&(dyn Checkable + '_)> {
+        if let Some(game) = self.library.games.iter().find(|g| g.id == id) {
+            return Some(game);
+        }
+        self.library
+            .watchlist
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g as &dyn Checkable)
+    }
+
+    /// The display name of either entry kind with this id.
+    fn entry_name(&self, id: u64) -> String {
+        self.checkable(id)
+            .map(|entry| entry.check_name().to_string())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn select(&mut self, id: u64) {
         self.selected = Some(id);
+        self.selected_tracked = None;
+        self.show_tracked = false;
         if let Some(game) = self.library.games.iter().find(|g| g.id == id) {
             self.edit.name = game.name.clone();
             self.edit.url = game.thread_url.clone();
             self.edit.version = game.installed_version.clone();
+        }
+    }
+
+    /// Opens the tracked-games tab (the sidebar's single "Tracked
+    /// games" entry below the watched folders): the central pane lists
+    /// every non-installed game being followed. Any entry selected
+    /// before stays selected in its details pane; the installed-game
+    /// selection and folder filter clear.
+    pub(crate) fn select_tracked_tab(&mut self) {
+        self.show_tracked = true;
+        self.selected = None;
+        self.selected_folder = None;
+        self.settings_open = false;
+    }
+
+    /// Selects a watch-list entry within the tracked tab: the entry
+    /// shows in the tab's details pane (see `ui::watchlist`), the tab
+    /// opens if it was not showing, and the shared edit buffers take
+    /// the entry's name/URL (the version buffer is unused for tracked
+    /// entries).
+    pub(crate) fn select_tracked(&mut self, id: u64) {
+        self.selected_tracked = Some(id);
+        self.show_tracked = true;
+        self.selected = None;
+        self.selected_folder = None;
+        self.settings_open = false;
+        if let Some(entry) = self.library.watchlist.iter().find(|g| g.id == id) {
+            self.edit.name = entry.name.clone();
+            self.edit.url = entry.thread_url.clone();
+            self.edit.version.clear();
+        }
+    }
+
+    /// Adds a watch-list entry from the tracked tab's form. The name is
+    /// required; the URL is optional but must be an F95Zone thread when
+    /// given. A thread already tracked — or already installed as a
+    /// normal game — is refused so the same thread cannot sit in both
+    /// lists. On success the new entry is selected (its details open).
+    /// Returns whether the entry was added.
+    pub(crate) fn add_tracked(&mut self, name: &str, raw_url: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            self.notify(Severity::Warning, "Give the tracked game a name first");
+            return false;
+        }
+        let raw_url = raw_url.trim();
+        let url = if raw_url.is_empty() {
+            String::new()
+        } else {
+            match f95::normalize_thread_url(raw_url) {
+                Some(u) => u,
+                None => {
+                    self.notify(
+                        Severity::Error,
+                        "That doesn't look like an F95Zone thread URL \
+                         (https://f95zone.to/threads/...) — leave it empty to find the link later",
+                    );
+                    return false;
+                }
+            }
+        };
+        if !url.is_empty() {
+            // Stored addresses are already canonical, but a hand-edited
+            // library file might not be — normalise both sides.
+            let same_thread = |stored: &str| {
+                !stored.is_empty()
+                    && f95::normalize_thread_url(stored).is_some_and(|u| u == url)
+            };
+            let known = self.library.games.iter().any(|g| same_thread(&g.thread_url))
+                || self
+                    .library
+                    .watchlist
+                    .iter()
+                    .any(|g| same_thread(&g.thread_url));
+            if known {
+                self.notify(
+                    Severity::Warning,
+                    "That thread is already in your library or watch list",
+                );
+                return false;
+            }
+        } else if self
+            .library
+            .watchlist
+            .iter()
+            .any(|g| g.thread_url.is_empty() && g.name.eq_ignore_ascii_case(name))
+        {
+            self.notify(
+                Severity::Warning,
+                format!("\"{name}\" is already on your watch list"),
+            );
+            return false;
+        }
+        let id = self.library.add_watchlist_entry(name.to_string(), url);
+        self.watch_add_open = false;
+        self.watch_add_name.clear();
+        self.watch_add_url.clear();
+        self.select_tracked(id);
+        self.notify(
+            Severity::Success,
+            format!("Now tracking \"{name}\" — Z95 will watch its thread for new versions"),
+        );
+        self.persist();
+        true
+    }
+
+    /// Writes the tracked page's buffers (name, thread URL) to the
+    /// entry. The tracked twin of `save_edit`: no installed version
+    /// exists to touch. Returns false on a validation refusal (the
+    /// reason is left on the entry's error and toasted).
+    pub(crate) fn save_tracked_edit(&mut self, id: u64) -> bool {
+        let raw_url = self.edit.url.trim().to_string();
+        let url = if raw_url.is_empty() {
+            String::new()
+        } else {
+            match f95::normalize_thread_url(&raw_url) {
+                Some(u) => u,
+                None => {
+                    let message = "That doesn't look like an F95Zone thread URL (https://f95zone.to/threads/...)";
+                    if let Some(entry) = self.library.watchlist.iter_mut().find(|g| g.id == id) {
+                        entry.error = Some(message.into());
+                    }
+                    self.notify(Severity::Error, message);
+                    return false;
+                }
+            }
+        };
+        let name = self.edit.name.trim().to_string();
+        if name.is_empty() {
+            let message = "Give the game a name first";
+            if let Some(entry) = self.library.watchlist.iter_mut().find(|g| g.id == id) {
+                entry.error = Some(message.into());
+            }
+            self.notify(Severity::Error, message);
+            return false;
+        }
+        let Some(entry) = self.library.watchlist.iter_mut().find(|g| g.id == id) else {
+            return false;
+        };
+        if url != entry.thread_url {
+            entry.error = None;
+        }
+        entry.name = name;
+        entry.thread_url = url;
+        if self.selected_tracked == Some(id)
+            && let Some(entry) = self.library.watchlist.iter().find(|g| g.id == id)
+        {
+            self.edit.name = entry.name.clone();
+            self.edit.url = entry.thread_url.clone();
+        }
+        self.library.watchlist.sort_by_key(|a| a.name.to_lowercase());
+        self.notify(Severity::Success, "Changes saved");
+        self.persist();
+        true
+    }
+
+    /// Stops tracking an entry: the watch-list twin of forgetting an
+    /// installed game, minus the ignored-folder bookkeeping (there is
+    /// no folder a rescan could re-admit).
+    pub(crate) fn remove_tracked(&mut self, id: u64) {
+        let name = self.entry_name(id);
+        self.library.forget_watchlist_entry(id);
+        if self.selected_tracked == Some(id) {
+            self.selected_tracked = None;
+        }
+        self.notify(Severity::Info, format!("Stopped tracking \"{name}\""));
+        self.persist();
+    }
+
+    /// Promotes a watch-list entry to an installed game: the user picks
+    /// the actual game folder, the entry keeps its id and thread data
+    /// (see `Library::promote_watchlist_entry`), and the new installed
+    /// game is selected with its guessed version unconfirmed — the
+    /// details pane (and the next launch's onboarding) asks about it
+    /// like any other newly found game. Cancelling the picker is a
+    /// silent no-op.
+    pub(crate) fn promote_tracked(&mut self, id: u64) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose the installed game folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        match self.library.promote_watchlist_entry(id, &path) {
+            Some(promoted_id) => {
+                self.selected_tracked = None;
+                self.select(promoted_id);
+                let name = self.entry_name(promoted_id);
+                self.notify(
+                    Severity::Success,
+                    format!("\"{name}\" is now an installed game — confirm its installed version in its details"),
+                );
+                self.persist();
+            }
+            None => {
+                // The entry still exists but promotion refused: an
+                // installed game already sits at the picked folder.
+                if self.library.watchlist.iter().any(|g| g.id == id) {
+                    self.notify(
+                        Severity::Warning,
+                        "An installed game already uses that folder — pick the game folder itself, or remove the installed entry first",
+                    );
+                }
+            }
         }
     }
 
@@ -910,11 +1185,14 @@ impl App {
     /// Rolls back a game's in-flight flags after a failed worker submit
     /// and records why on the game itself.
     fn fail_submit(&mut self, id: u64) {
-        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
-            game.busy = false;
-            game.finding_link = false;
-            game.pending_search_name = None;
-            game.error = Some("the background worker is no longer running — restart Z95 to check again".into());
+        if let Some(entry) = self.checkable_mut(id) {
+            entry.set_check_busy(false);
+            entry.set_check_finding_link(false);
+            let _ = entry.take_pending_search_name();
+            let _ = entry.take_pending_search_version();
+            entry.set_check_error(Some(
+                "the background worker is no longer running — restart Z95 to check again".into(),
+            ));
         }
     }
 
@@ -924,31 +1202,34 @@ impl App {
     /// `error` (except when the game is already busy) and None is returned.
     /// Shared by the single-game check and the batch sweep.
     fn prepare_thread_check(&mut self, id: u64) -> Option<String> {
-        let game = self.library.games.iter_mut().find(|g| g.id == id)?;
-        if game.busy {
+        let entry = self.checkable_mut(id)?;
+        if entry.check_busy() {
             return None;
         }
-        if game.thread_url.is_empty() {
-            game.error = Some("Set an F95Zone thread URL first".into());
+        if entry.check_thread_url().is_empty() {
+            entry.set_check_error(Some("Set an F95Zone thread URL first".into()));
             return None;
         }
         // Check the stored address again, in case the library file was edited by hand.
-        let Some(url) = f95::normalize_thread_url(&game.thread_url) else {
-            game.error = Some("The thread URL must be an F95Zone thread address".into());
+        let Some(url) = f95::normalize_thread_url(entry.check_thread_url()) else {
+            entry.set_check_error(Some(
+                "The thread URL must be an F95Zone thread address".into(),
+            ));
             return None;
         };
-        // A game whose onboarding prompt was skipped is not fetched at all until
-        // its version is manually added and confirmed.
-        if game.fetch_paused() {
-            game.error = Some(
+        // An installed game whose onboarding prompt was skipped is not
+        // fetched at all until its version is manually added and
+        // confirmed (`check_paused` is always false for tracked entries).
+        if entry.check_paused() {
+            entry.set_check_error(Some(
                 "Checks are paused for this game until its installed version is added and confirmed"
                     .into(),
-            );
+            ));
             return None;
         }
 
-        game.busy = true;
-        game.error = None;
+        entry.set_check_busy(true);
+        entry.set_check_error(None);
         Some(url)
     }
 
@@ -975,15 +1256,15 @@ impl App {
             return;
         }
         let normalized = {
-            let Some(game) = self.onboarding_game_mut(id) else {
+            let Some(entry) = self.checkable_mut(id) else {
                 return;
             };
-            if game.busy || game.finding_link {
+            if entry.check_busy() || entry.check_finding_link() {
                 return;
             }
             let Some(normalized) = f95::normalize_thread_url(url) else {
                 let message = "That doesn't look like an F95Zone thread URL — fix it or clear it to continue";
-                game.error = Some(message.into());
+                entry.set_check_error(Some(message.into()));
                 self.notify(Severity::Error, message);
                 return;
             };
@@ -1003,7 +1284,7 @@ impl App {
     /// explanation the user came in with. Inert without the WebView2
     /// Runtime, and in the onboarding demo (whose games are not real and
     /// whose link search is disabled).
-    pub(crate) fn start_search_verify(&mut self, id: u64, name: &str) {
+    pub(crate) fn start_search_verify(&mut self, id: u64, name: &str, version: &str) {
         if self.verify.is_some() || !self.webview2_available {
             return;
         }
@@ -1012,15 +1293,15 @@ impl App {
         }
         let name = name.trim();
         {
-            let Some(game) = self.onboarding_game_mut(id) else {
+            let Some(entry) = self.checkable_mut(id) else {
                 return;
             };
-            if game.busy || game.finding_link {
+            if entry.check_busy() || entry.check_finding_link() {
                 return;
             }
             if name.is_empty() {
                 let message = "Give the game a name first, then their thread can be searched for";
-                game.error = Some(message.into());
+                entry.set_check_error(Some(message.into()));
                 self.notify(Severity::Error, message);
                 return;
             }
@@ -1032,7 +1313,14 @@ impl App {
                 return;
             }
         };
-        self.begin_verify(id, url, VerifyKind::Search { name: name.to_string() });
+        self.begin_verify(
+            id,
+            url,
+            VerifyKind::Search {
+                name: name.to_string(),
+                version: version.trim().to_string(),
+            },
+        );
     }
 
     /// Queues a blocked operation for automatic resumption in the browser
@@ -1068,7 +1356,9 @@ impl App {
                 QueuedVerify::Thread { id, url } => {
                     self.start_verify_url(*id, url);
                 }
-                QueuedVerify::Search { id, name } => self.start_search_verify(*id, name),
+                QueuedVerify::Search { id, name, version } => {
+                    self.start_search_verify(*id, name, version)
+                }
             }
             if self.verify.is_some() {
                 break;
@@ -1102,10 +1392,10 @@ impl App {
         };
         match created {
             Ok(view) => {
-                if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
+                if let Some(entry) = self.checkable_mut(id) {
                     match &kind {
-                        VerifyKind::Thread => game.busy = true,
-                        VerifyKind::Search { .. } => game.finding_link = true,
+                        VerifyKind::Thread => entry.set_check_busy(true),
+                        VerifyKind::Search { .. } => entry.set_check_finding_link(true),
                     }
                 }
                 let now = Instant::now();
@@ -1164,9 +1454,9 @@ impl App {
         let mut to_resolve = queued;
         if let Some(session) = self.verify.take() {
             to_resolve.push(session.game_id);
-            if let Some(game) = self.library.games.iter_mut().find(|g| g.id == session.game_id) {
-                game.busy = false;
-                game.finding_link = false;
+            if let Some(entry) = self.checkable_mut(session.game_id) {
+                entry.set_check_busy(false);
+                entry.set_check_finding_link(false);
             }
         }
         for id in to_resolve {
@@ -1176,10 +1466,10 @@ impl App {
 
     /// Ends a verification with an error on its game (and a toast).
     fn fail_verify(&mut self, id: u64, message: String) {
-        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
-            game.busy = false;
-            game.finding_link = false;
-            game.error = Some(message.clone());
+        if let Some(entry) = self.checkable_mut(id) {
+            entry.set_check_busy(false);
+            entry.set_check_finding_link(false);
+            entry.set_check_error(Some(message.clone()));
         }
         // A deferred batch game resolves as failed here; when it was the
         // last outstanding id the batch summary speaks for the whole run,
@@ -1201,20 +1491,20 @@ impl App {
         // No game to apply to (the demo session, or a game forgotten
         // mid-verification): nothing is persisted, but the outcome is still
         // reported below.
-        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
-            game.busy = false;
+        if let Some(entry) = self.checkable_mut(id) {
+            entry.set_check_busy(false);
             if !title.is_empty() {
-                game.thread_title = title;
+                entry.set_check_thread_title(title);
             }
-            game.last_checked = Some(now_unix());
+            entry.set_check_last_checked(now_unix());
             match version {
                 Some(version) => {
-                    game.latest_version = Some(version);
-                    game.error = None;
+                    entry.set_check_latest_version(Some(version));
+                    entry.set_check_error(None);
                 }
-                None => {
-                    game.error = Some("No version found on the verified thread page".into())
-                }
+                None => entry.set_check_error(Some(
+                    "No version found on the verified thread page".into(),
+                )),
             }
             self.persist();
         }
@@ -1245,7 +1535,7 @@ impl App {
     /// `poll_results`. The game stays `finding_link` throughout — submitted
     /// here, cleared by that result. A still-blocked or result-less page
     /// fails plainly on the game instead.
-    fn apply_browser_search(&mut self, id: u64, name: &str, html: &str) {
+    fn apply_browser_search(&mut self, id: u64, name: &str, version: &str, html: &str) {
         if f95::search_was_blocked(html) {
             self.fail_verify(
                 id,
@@ -1266,13 +1556,14 @@ impl App {
             );
             return;
         }
-        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
-            game.busy = false;
-            game.finding_link = true;
+        if let Some(entry) = self.checkable_mut(id) {
+            entry.set_check_busy(false);
+            entry.set_check_finding_link(true);
         }
         if !self.submit_check(CheckKind::VerifyCandidates {
             id,
             name: name.to_string(),
+            version: version.to_string(),
             candidates,
         }) {
             self.fail_submit(id);
@@ -1386,8 +1677,8 @@ impl App {
                             Err(e) => self.fail_verify(session.game_id, e),
                         }
                     }
-                    VerifyKind::Search { name } => {
-                        self.apply_browser_search(session.game_id, name, &html);
+                    VerifyKind::Search { name, version } => {
+                        self.apply_browser_search(session.game_id, name, version, &html);
                     }
                 }
             }
@@ -1418,33 +1709,48 @@ impl App {
     }
 
     /// Searches for this game's F95Zone thread by name and, on a confident
-    /// match, fills in its thread URL (see `poll_results`). Returns false when
-    /// a search is already running for the game or it has no usable name.
-    pub(crate) fn find_thread_link(&mut self, id: u64, name: &str) -> bool {
+    /// match, fills in its thread URL (see `poll_results`). `version` is
+    /// the installed version as currently typed in the calling form (or
+    /// the saved one): a ranking signal for the finder, never a filter.
+    /// Returns false when a search is already running for the game or it
+    /// has no usable name.
+    pub(crate) fn find_thread_link(&mut self, id: u64, name: &str, version: &str) -> bool {
         let name = name.trim();
+        let version = version.trim();
+        let mut effective_version = version.to_string();
         {
-            let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+            let Some(entry) = self.checkable_mut(id) else {
                 return false;
             };
-            if game.busy || game.finding_link {
+            if entry.check_busy() || entry.check_finding_link() {
                 return false;
             }
             if name.is_empty() {
-                game.error = Some("Give the game a name first, then their thread can be searched for".into());
+                entry.set_check_error(Some(
+                    "Give the game a name first, then their thread can be searched for".into(),
+                ));
                 return false;
             }
-            game.finding_link = true;
+            entry.set_check_finding_link(true);
             // Remember the exact name searched under (it may be the details
             // pane's typed name, not the saved one): if DuckDuckGo blocks
             // this search, `poll_results` resumes it in the browser under
-            // the same name, automatically.
-            game.pending_search_name = Some(name.to_string());
-            game.error = None;
+            // the same name, automatically. Same for the version signal
+            // (see `pending_search_version` on `Game`): an empty typed
+            // version falls back to the entry's own (installed version
+            // for a game, empty for a tracked entry), so the HTTP search
+            // and a browser resumption rank identically.
+            if version.is_empty() {
+                effective_version = entry.search_version_fallback();
+            }
+            entry.set_pending_search(name.to_string(), effective_version.clone());
+            entry.set_check_error(None);
         }
         self.auto_verify_suppressed = false;
         let sent = self.submit_check(CheckKind::FindThread {
             id,
             name: name.to_string(),
+            version: effective_version,
         });
         if !sent {
             self.fail_submit(id);
@@ -1463,36 +1769,25 @@ impl App {
     /// caller: the details pane notifies before saving, so a failed save
     /// can replace that notification with the error.
     pub(crate) fn accept_found_link(&mut self, id: u64) -> Option<String> {
-        let game = self.library.games.iter_mut().find(|g| g.id == id)?;
-        let (Some(url), Some(title)) = (
-            game.pending_thread_url.take(),
-            game.pending_thread_title.take(),
-        ) else {
-            return None;
-        };
+        let entry = self.checkable_mut(id)?;
+        let (url, title) = entry.take_pending_thread()?;
         let url = f95::normalize_thread_url(&url)?;
-        game.thread_url = url.clone();
-        game.thread_title = title;
-        game.error = None;
+        entry.set_check_thread_url(url.clone());
+        entry.set_check_thread_title(title);
+        entry.set_check_error(None);
         Some(url)
     }
 
     /// Stores the suggested thread link the user confirmed in the details
     /// pane, syncing the edit buffer and notifying.
-    fn confirm_found_link(&mut self, id: u64) {
+    pub(crate) fn confirm_found_link(&mut self, id: u64) {
         let Some(url) = self.accept_found_link(id) else {
             return;
         };
-        if self.selected == Some(id) {
+        if self.selected == Some(id) || self.selected_tracked == Some(id) {
             self.edit.url = url;
         }
-        let name = self
-            .library
-            .games
-            .iter()
-            .find(|g| g.id == id)
-            .map(|g| g.name.clone())
-            .unwrap_or_default();
+        let name = self.entry_name(id);
         self.notify(
             Severity::Success,
             format!("Thread link saved for {name}"),
@@ -1502,9 +1797,8 @@ impl App {
 
     /// Drops a suggested thread link the user rejected. Nothing was stored.
     pub(crate) fn reject_found_link(&mut self, id: u64) {
-        if let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) {
-            game.pending_thread_url = None;
-            game.pending_thread_title = None;
+        if let Some(entry) = self.checkable_mut(id) {
+            entry.clear_pending_thread();
         }
     }
 
@@ -1573,6 +1867,46 @@ impl App {
     /// the ones an update comparison can be trusted for. (There used to be a
     /// separate "Check all" button doing exactly this once batch fetching was
     /// made confirmed-only; it was removed as redundant.)
+    /// Sends checks for every watch-list entry that has a thread URL,
+    /// as one batch request. Unlike `check_confirmed` this is *not* a
+    /// tracked batch (no `batch_ids`): tracked entries have no installed
+    /// version to compare against, so there is no batch summary to fire
+    /// — each refreshed `latest_version` simply shows on its page.
+    /// Returns how many were sent.
+    pub(crate) fn check_all_tracked(&mut self) -> usize {
+        let ids: Vec<u64> = self
+            .library
+            .watchlist
+            .iter()
+            .filter(|g| !g.thread_url.is_empty() && !g.busy && !g.finding_link)
+            .map(|g| g.id)
+            .collect();
+        let threads: Vec<(u64, String)> = ids
+            .into_iter()
+            .filter_map(|id| self.prepare_thread_check(id).map(|url| (id, url)))
+            .collect();
+        let count = threads.len();
+        if count == 0 {
+            return 0;
+        }
+        let ids: Vec<u64> = threads.iter().map(|(id, _)| *id).collect();
+        self.auto_verify_suppressed = false;
+        match self.worker.submit(CheckRequest {
+            kind: CheckKind::Threads { threads },
+        }) {
+            Ok(()) => {
+                self.pending += count;
+                count
+            }
+            Err(_) => {
+                for id in ids {
+                    self.fail_submit(id);
+                }
+                0
+            }
+        }
+    }
+
     pub(crate) fn check_confirmed(&mut self) {
         // No "Checking…" banner on success: the Check confirmed button
         // itself shows the loading state while checks are in flight, and
@@ -1729,11 +2063,8 @@ impl App {
 
     pub(crate) fn open_game_page(&mut self, id: u64) {
         let Some(url) = self
-            .library
-            .games
-            .iter()
-            .find(|g| g.id == id)
-            .map(|g| g.thread_url.clone())
+            .checkable(id)
+            .map(|entry| entry.check_thread_url().to_string())
         else {
             return;
         };
@@ -1758,12 +2089,7 @@ impl App {
         if !typed.is_empty() {
             typed
         } else {
-            self.library
-                .games
-                .iter()
-                .find(|g| g.id == id)
-                .map(|g| g.name.clone())
-                .unwrap_or_default()
+            self.entry_name(id)
         }
     }
 
@@ -1802,7 +2128,10 @@ impl App {
             DetailAction::RejectLink => self.reject_found_link(id),
             DetailAction::FindLink => {
                 let name = self.detail_search_name(id);
-                self.find_thread_link(id, &name);
+                // The version as typed in the pane (unsaved edits count:
+                // that is the version the user says is installed).
+                let version = self.edit.version.clone();
+                self.find_thread_link(id, &name, &version);
             }
             DetailAction::Open => {
                 if let Some(game) = self.library.games.iter().find(|g| g.id == id) {
@@ -1919,7 +2248,19 @@ impl App {
                 game.busy = false;
                 game.finding_link = false;
                 game.pending_search_name = None;
+                game.pending_search_version = None;
                 game.error = Some(
+                    "the background worker stopped — restart Z95 to check again".into(),
+                );
+            }
+        }
+        for entry in &mut self.library.watchlist {
+            if entry.busy || entry.finding_link {
+                entry.busy = false;
+                entry.finding_link = false;
+                entry.pending_search_name = None;
+                entry.pending_search_version = None;
+                entry.error = Some(
                     "the background worker stopped — restart Z95 to check again".into(),
                 );
             }
@@ -1952,37 +2293,46 @@ impl App {
             self.pending = self.pending.saturating_sub(1);
             let id = resp.id;
 
-            let Some(game) = self.library.games.iter_mut().find(|g| g.id == id) else {
+            // Read before borrowing the entry mutably (the helper
+            // borrows all of `self`, unlike the old direct field access).
+            let in_batch = self.batch_ids.contains(&id);
+            let Some(entry) = self.checkable_mut(id) else {
                 continue;
             };
-            let was_finding = game.finding_link;
-            let search_name = game.pending_search_name.take();
-            game.busy = false;
-            game.finding_link = false;
+            let was_finding = entry.check_finding_link();
+            let search_name = entry.take_pending_search_name();
+            let search_version = entry.take_pending_search_version();
+            entry.set_check_busy(false);
+            entry.set_check_finding_link(false);
 
             match resp.result {
                 Ok(CheckOutcome::Thread(info)) => {
                     thread_finished += 1;
-                    if self.batch_ids.contains(&id) {
-                        self.checked_since_summary.push(id);
-                    }
                     // A checker-only result carries no title (the thread page
                     // was not fetched); keep the last seen one rather than
                     // erasing it.
                     if !info.title.is_empty() {
-                        game.thread_title = info.title;
+                        entry.set_check_thread_title(info.title);
                     }
-                    game.last_checked = Some(now_unix());
+                    entry.set_check_last_checked(now_unix());
+                    let version_missing = info.version.is_none();
                     match info.version {
                         Some(v) => {
-                            game.latest_version = Some(v);
-                            game.error = None;
+                            entry.set_check_latest_version(Some(v));
+                            entry.set_check_error(None);
                         }
                         None => {
-                            game.error = Some("No version found in the thread title".into());
-                            if self.batch_ids.contains(&id) {
-                                self.batch_failed += 1;
-                            }
+                            entry.set_check_error(Some(
+                                "No version found in the thread title".into(),
+                            ));
+                        }
+                    }
+                    // Batch bookkeeping after the entry borrow's last
+                    // use (see `in_batch` above).
+                    if in_batch {
+                        self.checked_since_summary.push(id);
+                        if version_missing {
+                            self.batch_failed += 1;
                         }
                     }
                 }
@@ -1990,9 +2340,8 @@ impl App {
                     // A suggestion, not a save: matching is generous, so the
                     // user confirms in Details (or onboarding) that this really
                     // is the game's thread before it is stored.
-                    game.pending_thread_url = Some(candidate.url);
-                    game.pending_thread_title = Some(candidate.title);
-                    game.error = None;
+                    entry.set_pending_thread(candidate.url, candidate.title);
+                    entry.set_check_error(None);
                     found_count += 1;
                 }
                 Err(e) => {
@@ -2004,15 +2353,18 @@ impl App {
                     if was_finding && f95::is_search_blocked_error(&e) {
                         escalations.push(QueuedVerify::Search {
                             id,
-                            name: search_name.unwrap_or_else(|| game.name.clone()),
+                            name: search_name
+                                .unwrap_or_else(|| entry.check_name().to_string()),
+                            version: search_version
+                                .unwrap_or_else(|| entry.search_version_fallback()),
                         });
                     } else if !was_finding && f95::is_page_blocked_error(&e) {
                         escalations.push(QueuedVerify::Thread {
                             id,
-                            url: game.thread_url.clone(),
+                            url: entry.check_thread_url().to_string(),
                         });
                     }
-                    game.error = Some(e);
+                    entry.set_check_error(Some(e));
                     // A failed link search is reported on the game itself; only
                     // failed thread checks count towards the batch summary.
                     // A batch game escalating to the browser is *deferred*,
@@ -2400,6 +2752,11 @@ mod tests {
             onboarding: Default::default(),
             licenses: Default::default(),
             selected_folder: None,
+            show_tracked: false,
+            selected_tracked: None,
+            watch_add_open: false,
+            watch_add_name: String::new(),
+            watch_add_url: String::new(),
             selected: None,
             edit: Default::default(),
             search: String::new(),
@@ -2482,6 +2839,11 @@ mod tests {
             onboarding: Default::default(),
             licenses: Default::default(),
             selected_folder: None,
+            show_tracked: false,
+            selected_tracked: None,
+            watch_add_open: false,
+            watch_add_name: String::new(),
+            watch_add_url: String::new(),
             selected: None,
             edit: Default::default(),
             search: String::new(),
@@ -2529,7 +2891,7 @@ mod tests {
         // The browser-search entry point validates the name the same way
         // the HTTP search does, and likewise never opens a session (or
         // marks the game finding) without a window to create one in.
-        app.start_search_verify(1, "  ");
+        app.start_search_verify(1, "  ", "");
         assert!(app.verify.is_none());
         assert!(!app.library.games[0].finding_link);
         assert!(
@@ -2540,7 +2902,7 @@ mod tests {
             "{:?}",
             app.library.games[0].error
         );
-        app.start_search_verify(1, "Some Game");
+        app.start_search_verify(1, "Some Game", "v1.0");
         assert!(app.verify.is_none());
         assert!(!app.library.games[0].finding_link);
         assert!(
@@ -2591,6 +2953,11 @@ mod tests {
             onboarding: Default::default(),
             licenses: Default::default(),
             selected_folder: None,
+            show_tracked: false,
+            selected_tracked: None,
+            watch_add_open: false,
+            watch_add_name: String::new(),
+            watch_add_url: String::new(),
             selected: None,
             edit: Default::default(),
             search: String::new(),
@@ -2604,7 +2971,7 @@ mod tests {
         };
 
         let results_html = r#"<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ff95zone.to%2Fthreads%2Fa-night-with-yoruichi.247448%2F&amp;rut=x">A Night With: Yoruichi [v1.0] [Naughty Narratives] - F95zone</a>"#;
-        app.apply_browser_search(1, "A Night With: Yoruichi", results_html);
+        app.apply_browser_search(1, "A Night With: Yoruichi", "v1.0", results_html);
         assert_eq!(app.pending, 1, "verification request submitted");
         assert!(app.library.games[0].finding_link);
         assert!(!app.library.games[0].busy);
@@ -2614,7 +2981,7 @@ mod tests {
         // blocked-search one the details/onboarding solve buttons key on.
         app.library.games[0].finding_link = false;
         app.pending = 0;
-        app.apply_browser_search(1, "A Night With: Yoruichi", "<div class=\"anomaly-modal\">x</div>");
+        app.apply_browser_search(1, "A Night With: Yoruichi", "", "<div class=\"anomaly-modal\">x</div>");
         assert_eq!(app.pending, 0);
         assert!(!app.library.games[0].finding_link);
         assert!(
@@ -2665,6 +3032,11 @@ mod tests {
             onboarding: Default::default(),
             licenses: Default::default(),
             selected_folder: None,
+            show_tracked: false,
+            selected_tracked: None,
+            watch_add_open: false,
+            watch_add_name: String::new(),
+            watch_add_url: String::new(),
             selected: None,
             edit: Default::default(),
             search: String::new(),
@@ -2682,6 +3054,7 @@ mod tests {
         app.enqueue_verify(QueuedVerify::Search {
             id: 1,
             name: "game1".into(),
+            version: String::new(),
         });
         assert_eq!(app.verify_queue.len(), 2, "duplicate thread verify dropped");
 

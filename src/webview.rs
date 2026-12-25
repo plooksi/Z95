@@ -211,13 +211,30 @@ pub struct BrowserView {
     /// it every frame keeps stealing activation from the root window, and
     /// egui then surrenders keyboard focus (a text field's selection
     /// highlight vanishes the moment it is clicked into). Forwarding only
-    /// transitions avoids that entirely.
+    /// transitions — and handing focus back to the root window on each
+    /// transition (see `set_visible`) — avoids that entirely.
     #[cfg(windows)]
     last_bounds: std::cell::Cell<Option<(i32, i32, u32, u32)>>,
     #[cfg(windows)]
     last_visible: std::cell::Cell<bool>,
     #[cfg(not(windows))]
     _stub: (),
+}
+
+/// Returns OS keyboard focus to the root window before the child
+/// window is destroyed: if the webview held focus when its session
+/// ended (the page became ready while the user was interacting with
+/// it), destroying the focused child leaves activation in limbo and
+/// the egui window can stay "unfocused" (no focus highlight/caret in
+/// text fields). Explicitly focusing the parent first — while the
+/// view is still alive — settles it on the root window. Harmless when
+/// the user has meanwhile switched to another app: SetFocus simply
+/// fails then, and the result is ignored.
+#[cfg(windows)]
+impl Drop for BrowserView {
+    fn drop(&mut self) {
+        let _ = self.view.focus_parent();
+    }
 }
 
 impl BrowserView {
@@ -250,11 +267,6 @@ impl BrowserView {
         }
         #[cfg(windows)]
         {
-            // On GNU x86-64 builds the WebView2 loader entry points are
-            // defined by our runtime-load shim (see `webview2_loader`);
-            // reference them so they cannot be discarded as dead code.
-            #[cfg(all(target_env = "gnu", target_arch = "x86_64"))]
-            crate::webview2_loader::ensure_linked();
             let profile_dir = crate::settings::webview_profile_dir();
             std::fs::create_dir_all(&profile_dir)
                 .map_err(|e| format!("could not create the browser profile folder: {e}"))?;
@@ -262,6 +274,12 @@ impl BrowserView {
             let view = wry::WebViewBuilder::new_with_web_context(&mut context)
                 .with_url(url)
                 .with_visible(false)
+                // Wry defaults to focused: creation would MoveFocus into
+                // the (hidden) controller and steal OS keyboard focus
+                // from the egui window. The browser takes focus only
+                // when the user clicks into it (the container window
+                // forwards WM_SETFOCUS then).
+                .with_focused(false)
                 .with_devtools(false)
                 .with_navigation_handler(move |url| navigation_allowed(search, &url))
                 .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
@@ -315,6 +333,17 @@ impl BrowserView {
         {
             if self.last_visible.replace(visible) != visible {
                 let _ = self.view.set_visible(visible);
+                // `set_visible(true)` is a ShowWindow(SW_SHOW), which
+                // *activates* the child window: the root window then
+                // loses OS keyboard focus, egui reports the viewport
+                // unfocused, and focused text fields lose their focus
+                // highlight (and caret) even though egui still holds
+                // the focus logically. Hand focus straight back to the
+                // root window; clicking into the webview focuses it
+                // again via the container's WM_SETFOCUS forwarding.
+                // Transition-only (like the call above), so a user
+                // actually working in the webview is never interrupted.
+                let _ = self.view.focus_parent();
             }
         }
         #[cfg(not(windows))]

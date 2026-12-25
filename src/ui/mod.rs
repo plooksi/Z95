@@ -12,6 +12,7 @@ mod licenses;
 mod nav;
 mod onboarding;
 mod settings;
+mod watchlist;
 
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,30 @@ const DETAILS_WIDTH: f32 = 320.0;
 /// drains smoothly (and it still dismisses on time) while idle.
 const TOAST_REPAINT: Duration = Duration::from_millis(16);
 
+/// What the full-screen onboarding page-progression renders this frame:
+/// the onboarding page itself, a browser verification covering it (also
+/// full-scope — see the `Verify` arm in `shell`), or the normal panes.
+/// Extracted as a pure decision so the precedence is testable without a
+/// real browser session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OnboardingMode {
+    Page,
+    Verify,
+    Normal,
+}
+
+fn onboarding_mode(open: bool, has_candidates: bool, verify_active: bool) -> OnboardingMode {
+    if open && has_candidates {
+        if verify_active {
+            OnboardingMode::Verify
+        } else {
+            OnboardingMode::Page
+        }
+    } else {
+        OnboardingMode::Normal
+    }
+}
+
 /// Draws the panels of the main window and the page under them. Called once
 /// per frame from `eframe::App::ui` (see `crate::app`).
 pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
@@ -49,21 +74,50 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
     // it is showing; the normal panes only appear once it is done. In demo
     // mode the candidates are the synthetic demo games, not the library's.
     let has_onboarding_candidates = !app.onboarding.queue(&app.library.games).is_empty();
-    // A running browser verification covers onboarding in the central
-    // panel below: the session keeps polling behind this branch, and the
-    // page simply resumes when it ends.
-    if app.onboarding.open && has_onboarding_candidates && app.verify.is_none() {
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.layer)
-                    .inner_margin(egui::Margin::same(24)),
-            )
-            .show(ui, |ui| app.onboarding_page(ui, &p));
-        show_toast(app, ui, &p);
-        frame::window_border(ui, &p, app.window.maximized);
-        frame::resize_handles(ui, app.window.maximized);
-        return;
+    match onboarding_mode(
+        app.onboarding.open,
+        has_onboarding_candidates,
+        app.verify.is_some(),
+    ) {
+        OnboardingMode::Page => {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.layer)
+                        .inner_margin(egui::Margin::same(24)),
+                )
+                .show(ui, |ui| app.onboarding_page(ui, &p));
+            show_toast(app, ui, &p);
+            frame::window_border(ui, &p, app.window.maximized);
+            frame::resize_handles(ui, app.window.maximized);
+            return;
+        }
+        OnboardingMode::Verify => {
+            // A browser verification started from onboarding (a find-link
+            // search or thread check the bot check blocked) takes over
+            // the *full* scope too — no sidebar, no details pane — so
+            // there is no way to wander off and escape the onboarding
+            // page behind the session. The session keeps polling, and
+            // onboarding simply resumes when it ends.
+            let mut cancel_verify = false;
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.layer)
+                        .inner_margin(egui::Margin::same(24)),
+                )
+                .show(ui, |ui| {
+                    cancel_verify = verify_page(app, ui, &p);
+                });
+            if cancel_verify {
+                app.cancel_verify();
+            }
+            show_toast(app, ui, &p);
+            frame::window_border(ui, &p, app.window.maximized);
+            frame::resize_handles(ui, app.window.maximized);
+            return;
+        }
+        OnboardingMode::Normal => {}
     }
     if app.onboarding.open && !has_onboarding_candidates {
         // The queue drained (last game answered on the previous frame).
@@ -85,24 +139,45 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
 
     // The details pane belongs to the library page: while Settings replaces
     // the central page it is hidden (not deselected), so closing Settings
-    // returns to the same game with its edit buffers intact.
-    if !app.settings_open
-        && let Some(id) = app.selected
-    {
-        let action = egui::Panel::right("details")
-            .exact_size(DETAILS_WIDTH)
-            .resizable(false)
-            .show_separator_line(true)
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.layer)
-                    .inner_margin(egui::Margin::same(16)),
-            )
-            .show(ui, |ui| app.detail_panel(ui, &p, id))
-            .inner;
+    // returns to the same game with its edit buffers intact. On the
+    // tracked-games tab the same pane shows the selected tracked entry
+    // instead (see `ui::watchlist`) — the tab is the list, the pane is
+    // the per-game editor, exactly like installed games.
+    if !app.settings_open {
+        if let Some(id) = app.selected {
+            let action = egui::Panel::right("details")
+                .exact_size(DETAILS_WIDTH)
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.layer)
+                        .inner_margin(egui::Margin::same(16)),
+                )
+                .show(ui, |ui| app.detail_panel(ui, &p, id))
+                .inner;
 
-        if let Some(action) = action {
-            app.handle_detail(id, action);
+            if let Some(action) = action {
+                app.handle_detail(id, action);
+            }
+        } else if app.show_tracked
+            && let Some(id) = app.selected_tracked
+        {
+            let action = egui::Panel::right("tracked-details")
+                .exact_size(DETAILS_WIDTH)
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.layer)
+                        .inner_margin(egui::Margin::same(16)),
+                )
+                .show(ui, |ui| app.tracked_detail_panel(ui, &p, id))
+                .inner;
+
+            if let Some(action) = action {
+                app.handle_tracked_detail(id, action);
+            }
         }
     }
 
@@ -200,8 +275,15 @@ fn verify_page(app: &mut App, ui: &mut egui::Ui, p: &Palette) -> bool {
                 .games
                 .iter()
                 .find(|game| game.id == session.game_id)
+                .map(|game| game.name.clone())
+                .or_else(|| {
+                    app.library
+                        .watchlist
+                        .iter()
+                        .find(|game| game.id == session.game_id)
+                        .map(|game| game.name.clone())
+                })
         })
-        .map(|game| game.name.clone())
         // Gameless sessions (the demo, or a game forgotten mid-verification)
         // still get a sane heading.
         .unwrap_or_else(|| "thread".to_string());
@@ -336,7 +418,7 @@ pub(crate) fn show_toast(app: &mut App, ui: &mut egui::Ui, p: &Palette) {
 #[cfg(test)]
 mod tests {
     use crate::app::{App, ToastState};
-    use crate::model::test_game;
+    use crate::model::{test_game, test_tracked_game};
     use crate::theme::{self, Mode};
     use crate::worker::Worker;
 
@@ -396,6 +478,11 @@ mod tests {
             onboarding: Default::default(),
             licenses: Default::default(),
             selected_folder: None,
+            show_tracked: false,
+            selected_tracked: None,
+            watch_add_open: false,
+            watch_add_name: String::new(),
+            watch_add_url: String::new(),
             selected: Some(1),
             edit: Default::default(),
             search: String::new(),
@@ -480,6 +567,66 @@ mod tests {
             !gone.contains("have updates available"),
             "expired toast must not be drawn"
         );
+    }
+
+    /// The sidebar carries a single "Tracked games" tab entry (with
+    /// count) below the watched folders; opening it shows the tracked
+    /// tab page (explanation, check-all, the entry's latest version)
+    /// with the selected entry's editor in the details pane — and no
+    /// installed-version confirmation anywhere.
+    #[test]
+    fn tracked_tab_and_details_pane_render() {
+        let ctx = theme::test_context(Mode::Dark);
+        let mut entry = test_tracked_game(9);
+        entry.name = "Wanted Game".into();
+        entry.latest_version = Some("v1.3".into());
+        let mut app = App::test_app(crate::model::Library {
+            games: vec![test_game(1, true, false)],
+            watchlist: vec![entry],
+            ..Default::default()
+        });
+        app.select_tracked(9);
+        assert!(app.show_tracked, "selecting a tracked entry opens the tab");
+        assert_eq!(app.selected_tracked, Some(9));
+        assert_eq!(app.selected, None, "selecting tracked clears installed selection");
+        assert_eq!(app.edit.name, "Wanted Game");
+        assert_eq!(app.edit.url, "https://f95zone.to/threads/game.1/");
+
+        theme::run_headless(&ctx, Mode::Dark, egui::vec2(1400.0, 800.0), |ui, p| {
+            shell(&mut app, ui, *p);
+        });
+        let output = theme::run_headless(&ctx, Mode::Dark, egui::vec2(1400.0, 800.0), |ui, p| {
+            shell(&mut app, ui, *p);
+        });
+        drop(app);
+
+        let mut text = String::new();
+        shape_texts(&output.shapes, &mut text);
+        assert!(text.contains("Tracked games (1)"), "sidebar tab entry with count: {text:?}");
+        assert!(text.contains("Check all tracked"), "tab bulk-check command: {text:?}");
+        assert!(text.contains("Track a game"), "tab add command: {text:?}");
+        assert!(text.contains("Wanted Game"), "entry listed in the tab: {text:?}");
+        assert!(text.contains("Latest v1.3"), "checked version in the list row: {text:?}");
+        assert!(text.contains("Not installed yet"), "details pane note: {text:?}");
+        assert!(text.contains("Mark as installed"), "promote action in details: {text:?}");
+        assert!(text.contains("Stop tracking"), "remove action in details: {text:?}");
+        assert!(
+            !text.contains("Confirm version"),
+            "tracked UI must not ask to confirm an installed version: {text:?}"
+        );
+    }
+
+    /// While onboarding is showing, a running browser verification
+    /// covers the *whole* window (no sidebar to escape through) — the
+    /// precedence decision behind that, for every combination.
+    #[test]
+    fn onboarding_mode_verify_covers_the_full_scope() {
+        use super::{OnboardingMode, onboarding_mode};
+        assert_eq!(onboarding_mode(true, true, false), OnboardingMode::Page);
+        assert_eq!(onboarding_mode(true, true, true), OnboardingMode::Verify);
+        assert_eq!(onboarding_mode(true, false, true), OnboardingMode::Normal);
+        assert_eq!(onboarding_mode(false, true, true), OnboardingMode::Normal);
+        assert_eq!(onboarding_mode(false, false, false), OnboardingMode::Normal);
     }
 
     /// The onboarding demo mode (`Z95_DEMO_ONBOARDING=1`) shows the real

@@ -645,6 +645,7 @@ pub fn fetch_thread_link(
     search_client: &Client,
     thread_client: &Client,
     game_name: &str,
+    known_version: &str,
     pace: &dyn Fn(),
 ) -> Result<ThreadCandidate, String> {
     let name = game_name.trim();
@@ -682,7 +683,7 @@ pub fn fetch_thread_link(
     // thread client (host-confined redirects), never the search client
     // whose redirect policy allows any HTTPS host.
     pace();
-    verify_thread_candidates(thread_client, name, &candidates, pace)
+    verify_thread_candidates(thread_client, name, known_version, &candidates, pace)
 }
 
 /// Verifies search candidates for `game_name` best-first by fetching each
@@ -702,6 +703,7 @@ const MAX_VERIFY_ATTEMPTS: usize = 5;
 pub fn verify_thread_candidates(
     client: &Client,
     game_name: &str,
+    known_version: &str,
     candidates: &[ThreadCandidate],
     pace: &dyn Fn(),
 ) -> Result<ThreadCandidate, String> {
@@ -720,7 +722,7 @@ pub fn verify_thread_candidates(
     // Requests are paced (`pace` before each after the first, plus the
     // caller's own between-jobs pause) and capped at `MAX_VERIFY_ATTEMPTS`.
     let mut request_error: Option<String> = None;
-    for (attempted, candidate) in ranked_thread_matches(name, candidates)
+    for (attempted, candidate) in ranked_thread_matches(name, candidates, known_version)
         .into_iter()
         .enumerate()
     {
@@ -738,10 +740,14 @@ pub fn verify_thread_candidates(
                 // the game name at all, this is a different game's thread
                 // — not a match, version or not.
                 if !info.title.is_empty()
-                    && ranked_thread_matches(name, std::slice::from_ref(&ThreadCandidate {
-                        title: info.title.clone(),
-                        url: candidate.url.clone(),
-                    }))
+                    && ranked_thread_matches(
+                        name,
+                        std::slice::from_ref(&ThreadCandidate {
+                            title: info.title.clone(),
+                            url: candidate.url.clone(),
+                        }),
+                        known_version,
+                    )
                     .is_empty()
                 {
                     continue;
@@ -1026,6 +1032,16 @@ fn match_title_tokens(title: &str) -> Vec<String> {
     name_tokens(&cleaned)
 }
 
+/// Whether two version strings denote the same version, reusing the
+/// app's version ordering (`model::is_newer`): neither is newer than
+/// the other. Callers gate on both sides containing a digit, so
+/// numberless strings ("Final" vs "1.0") never read as equal here;
+/// trailing-zero and descriptor differences ("v1.0" vs "1.0.0",
+/// "v1.0 GOLD") correctly read as equal.
+fn versions_look_equal(a: &str, b: &str) -> bool {
+    !crate::model::is_newer(a, b) && !crate::model::is_newer(b, a)
+}
+
 /// Ranks the candidates whose titles plausibly match the game name, best
 /// first (search rank breaks ties), generously:
 /// folder-derived names are often much longer than the thread title (edition,
@@ -1036,6 +1052,26 @@ fn match_title_tokens(title: &str) -> Vec<String> {
 /// bonus; search rank breaks ties. Empty when nothing is even plausibly
 /// the game.
 ///
+/// Two signals refine the token score, both aimed at "wrong sibling
+/// thread" mistakes (the reported case: installed "SpunkStock v1.0"
+/// ranked below "SpunkStock 2 [v0.1]" purely because the sequel's
+/// shorter title scored higher precision than the original's
+/// "SpunkStock: Music Festival [v1.0]"):
+///
+/// * An unmatched *numeric* title token ("SpunkStock **2**") is a
+///   sequel/episode marker, far more discriminating than an unmatched
+///   subtitle word, so it costs the candidate a flat penalty instead of
+///   the mild precision dip every extra word pays. (A wanted number —
+///   the folder really is the sequel — is matched, not penalised.)
+/// * `known_version` (the installed version as typed/guessed by the
+///   user, `""` when unknown) is compared with the candidate's
+///   bracketed title version: an exact match is a strong bonus, a
+///   bracket version *older* than the installed one a small penalty
+///   (threads only move forward, so an older-bracket thread is likely
+///   a different release line), and a *newer* bracket version is
+///   neutral (the installed copy predating the thread's latest release
+///   is the normal case). No bracket version in the title: neutral.
+///
 /// Generosity trades precision for recall, so callers must not store the
 /// result unchecked: `fetch_thread_link` verifies each candidate by
 /// fetching its page (rejecting mod/request threads whose search titles
@@ -1044,6 +1080,7 @@ fn match_title_tokens(title: &str) -> Vec<String> {
 fn ranked_thread_matches(
     game_name: &str,
     candidates: &[ThreadCandidate],
+    known_version: &str,
 ) -> Vec<ThreadCandidate> {
     let unique = |tokens: Vec<String>| -> Vec<String> {
         let mut seen: Vec<String> = Vec::new();
@@ -1096,7 +1133,30 @@ fn ranked_thread_matches(
         // "VN - Ren'Py - Completed - A Night With: Spirit"), with precision as
         // a tiebreaker and a small bonus for a title that is a prefix of the
         // folder name or vice versa.
-        let score = recall + 0.5 * precision + if prefix_bonus { 0.1 } else { 0.0 };
+        let mut score = recall + 0.5 * precision + if prefix_bonus { 0.1 } else { 0.0 };
+        // Unmatched numeric token(s) in the title: a sequel marker the
+        // folder name does not ask for (see the doc comment). Flat, not
+        // per-token, so a long numbered subtitle cannot sink a thread
+        // below the plausibility gate's neighbours entirely.
+        if have
+            .iter()
+            .any(|t| t.chars().all(|c| c.is_ascii_digit()) && !want.contains(t))
+        {
+            score -= 0.3;
+        }
+        // Title-bracket version vs the installed version (see doc).
+        let known_version = known_version.trim();
+        if !known_version.is_empty()
+            && let Some(bracket) = version_from_title(&candidate.title)
+            && bracket.chars().any(|c| c.is_ascii_digit())
+            && known_version.chars().any(|c| c.is_ascii_digit())
+        {
+            if versions_look_equal(&bracket, known_version) {
+                score += 0.35;
+            } else if crate::model::is_newer(known_version, &bracket) {
+                score -= 0.15;
+            }
+        }
         scored.push((score, candidate));
     }
     // Stable, so equal scores keep search-result order (the old tie-break).
@@ -1336,7 +1396,18 @@ mod tests {
         game_name: &str,
         candidates: &[ThreadCandidate],
     ) -> Option<ThreadCandidate> {
-        ranked_thread_matches(game_name, candidates).into_iter().next()
+        ranked_thread_matches(game_name, candidates, "").into_iter().next()
+    }
+
+    /// The top-ranked match for a name plus a known installed version.
+    fn pick_thread_match_v(
+        game_name: &str,
+        known_version: &str,
+        candidates: &[ThreadCandidate],
+    ) -> Option<ThreadCandidate> {
+        ranked_thread_matches(game_name, candidates, known_version)
+            .into_iter()
+            .next()
     }
 
     #[test]
@@ -1399,6 +1470,58 @@ mod tests {
         assert!(pick_thread_match("", &candidates).is_none());
         // A "-pc" folder suffix does not block matching.
         assert!(pick_thread_match("A Night With: Yoruichi-pc", &candidates).is_some());
+    }
+
+    #[test]
+    fn sequel_and_version_signals_rank_the_original_first() {
+        // The reported case: folder "SpunkStock v1.0 PC" parses to name
+        // "SpunkStock" + installed "v1.0". The original's long subtitle
+        // ("Music Festival") tanks its precision next to the sequel's
+        // short "SpunkStock 2" title, so token scoring alone picked the
+        // sequel (listed first here, as search had it first visible).
+        let candidate = |title: &str, slug: &str| ThreadCandidate {
+            title: title.to_string(),
+            url: format!("https://f95zone.to/threads/{slug}/"),
+        };
+        let original = candidate(
+            "SpunkStock: Music Festival [v1.0] [Regulus]",
+            "spunkstock-music-festival-v1-0-regulus.100",
+        );
+        let sequel = candidate(
+            "SpunkStock 2 [v0.1] [Regulus]",
+            "spunkstock-2-v0-1-regulus.200",
+        );
+        let both = [sequel.clone(), original.clone()];
+
+        // No version known: the sequel's unmatched "2" still loses.
+        let picked = pick_thread_match("SpunkStock", &both).expect("a thread should match");
+        assert_eq!(picked.url, original.url);
+
+        // Installed v1.0 known: the original's bracket matches it
+        // exactly and the sequel's older bracket counts against it.
+        let picked = pick_thread_match_v("SpunkStock", "v1.0", &both)
+            .expect("a thread should match");
+        assert_eq!(picked.url, original.url);
+
+        // The sequel itself, correctly identified when asked for.
+        let picked = pick_thread_match_v("SpunkStock 2", "v0.1", &both)
+            .expect("the sequel should match");
+        assert_eq!(picked.url, sequel.url);
+
+        // Equal titles: the bracket matching the installed version wins
+        // over search order, and a *newer* bracket (thread moved on
+        // since the installed copy) still ranks (no penalty).
+        let current = candidate("Some Game [v1.2] [Dev]", "some-game-v1-2.300");
+        let stale = candidate("Some Game [v0.9] [Dev]", "some-game-v0-9.301");
+        let picked = pick_thread_match_v("Some Game", "1.2", &[stale.clone(), current.clone()])
+            .expect("a thread should match");
+        assert_eq!(picked.url, current.url);
+        let newer = candidate("Some Game [v1.5] [Dev]", "some-game-v1-5.302");
+        let picked = pick_thread_match_v("Some Game", "v1.2", &[newer.clone(), stale.clone()])
+            .expect("a thread should match");
+        // Exact match is gone here; newer bracket must not be penalised
+        // below the older-bracket thread.
+        assert_eq!(picked.url, newer.url);
     }
 
     #[test]
@@ -1487,7 +1610,8 @@ mod tests {
         // why `fetch_thread_link` verifies by fetching the page and falls
         // through to the next ranked candidate.
         assert!(!is_mod_thread_title(&bare_mod.title));
-        let ranked = ranked_thread_matches("Unholy Maiden", &[bare_mod.clone(), game.clone()]);
+        let ranked =
+            ranked_thread_matches("Unholy Maiden", &[bare_mod.clone(), game.clone()], "");
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].url, bare_mod.url);
         assert_eq!(ranked[1].url, game.url);

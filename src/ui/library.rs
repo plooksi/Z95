@@ -70,6 +70,13 @@ impl App {
             self.settings_page(ui, p);
             return;
         }
+        // The tracked-games tab (sidebar entry below the watched
+        // folders) replaces the installed library list with the
+        // non-installed games being followed.
+        if self.show_tracked {
+            self.tracked_tab_page(ui, p);
+            return;
+        }
 
         let title = match &self.selected_folder {
             Some(f) => f
@@ -458,14 +465,14 @@ impl App {
             self.check_game(id);
         }
         if let Some(id) = find_link {
-            let name = self
+            let (name, version) = self
                 .library
                 .games
                 .iter()
                 .find(|g| g.id == id)
-                .map(|g| g.name.clone())
+                .map(|g| (g.name.clone(), g.installed_version.clone()))
                 .unwrap_or_default();
-            self.find_thread_link(id, &name);
+            self.find_thread_link(id, &name, &version);
         }
         if let Some(id) = open_page {
             self.open_game_page(id);
