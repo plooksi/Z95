@@ -6,7 +6,7 @@ Z95 watches your F95Zone game folders and tells you when a newer version is out.
 
 ## Download
 
-Download `z95.exe` from the Releases page and run it — no installation, no extra files needed.
+Download `z95.exe` from the [Releases page](../../releases) and run it — no installation, no extra files needed.
 
 Requires 64-bit Windows 10 (1809+) or Windows 11. Update checks work out of the box; the embedded-browser fallback for site challenges uses the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/), which ships with Windows 11 and most recent Windows 10 installs.
 
@@ -23,9 +23,9 @@ Want to follow a game before you install it? Open the **Tracked games** tab belo
 - Automatic update checks, one game or all confirmed games at once
 - Finds F95Zone threads by name when you don't have a link
 - **Tracked games** tab for games you follow but haven't installed yet
-- Handles Cloudflare/DuckDuckGo challenges automatically in an embedded browser
+- Passes Cloudflare/DuckDuckGo challenges in an embedded browser, then resumes automatically
 - Renames and new folders are picked up while the app is running
-- Your data never leaves your PC — no account, nothing uploaded
+- No account and no analytics — your library stays on your PC; checks only contact F95Zone (and DuckDuckGo when finding a link), like visiting those sites
 
 ## Where your data lives
 
@@ -41,7 +41,7 @@ cargo +stable-x86_64-pc-windows-msvc build --release --target x86_64-pc-windows-
 # -> target\x86_64-pc-windows-msvc\release\z95.exe (the only file needed)
 ```
 
-The exe statically links the C runtime, so it runs on a clean Windows install with nothing to pre-install.
+The exe statically links the C runtime, so no VC++ redistributable is needed on a clean Windows install.
 
 ## Not affiliated with F95Zone
 
