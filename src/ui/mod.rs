@@ -32,6 +32,30 @@ const DETAILS_WIDTH: f32 = 320.0;
 /// drains smoothly (and it still dismisses on time) while idle.
 const TOAST_REPAINT: Duration = Duration::from_millis(16);
 
+/// What the full-screen onboarding page-progression renders this frame:
+/// the onboarding page itself, a browser verification covering it (also
+/// full-scope — see the `Verify` arm in `shell`), or the normal panes.
+/// Extracted as a pure decision so the precedence is testable without a
+/// real browser session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OnboardingMode {
+    Page,
+    Verify,
+    Normal,
+}
+
+fn onboarding_mode(open: bool, has_candidates: bool, verify_active: bool) -> OnboardingMode {
+    if open && has_candidates {
+        if verify_active {
+            OnboardingMode::Verify
+        } else {
+            OnboardingMode::Page
+        }
+    } else {
+        OnboardingMode::Normal
+    }
+}
+
 /// Draws the panels of the main window and the page under them. Called once
 /// per frame from `eframe::App::ui` (see `crate::app`).
 pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
@@ -50,21 +74,50 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
     // it is showing; the normal panes only appear once it is done. In demo
     // mode the candidates are the synthetic demo games, not the library's.
     let has_onboarding_candidates = !app.onboarding.queue(&app.library.games).is_empty();
-    // A running browser verification covers onboarding in the central
-    // panel below: the session keeps polling behind this branch, and the
-    // page simply resumes when it ends.
-    if app.onboarding.open && has_onboarding_candidates && app.verify.is_none() {
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(p.layer)
-                    .inner_margin(egui::Margin::same(24)),
-            )
-            .show(ui, |ui| app.onboarding_page(ui, &p));
-        show_toast(app, ui, &p);
-        frame::window_border(ui, &p, app.window.maximized);
-        frame::resize_handles(ui, app.window.maximized);
-        return;
+    match onboarding_mode(
+        app.onboarding.open,
+        has_onboarding_candidates,
+        app.verify.is_some(),
+    ) {
+        OnboardingMode::Page => {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.layer)
+                        .inner_margin(egui::Margin::same(24)),
+                )
+                .show(ui, |ui| app.onboarding_page(ui, &p));
+            show_toast(app, ui, &p);
+            frame::window_border(ui, &p, app.window.maximized);
+            frame::resize_handles(ui, app.window.maximized);
+            return;
+        }
+        OnboardingMode::Verify => {
+            // A browser verification started from onboarding (a find-link
+            // search or thread check the bot check blocked) takes over
+            // the *full* scope too — no sidebar, no details pane — so
+            // there is no way to wander off and escape the onboarding
+            // page behind the session. The session keeps polling, and
+            // onboarding simply resumes when it ends.
+            let mut cancel_verify = false;
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.layer)
+                        .inner_margin(egui::Margin::same(24)),
+                )
+                .show(ui, |ui| {
+                    cancel_verify = verify_page(app, ui, &p);
+                });
+            if cancel_verify {
+                app.cancel_verify();
+            }
+            show_toast(app, ui, &p);
+            frame::window_border(ui, &p, app.window.maximized);
+            frame::resize_handles(ui, app.window.maximized);
+            return;
+        }
+        OnboardingMode::Normal => {}
     }
     if app.onboarding.open && !has_onboarding_candidates {
         // The queue drained (last game answered on the previous frame).
@@ -561,6 +614,19 @@ mod tests {
             !text.contains("Confirm version"),
             "tracked UI must not ask to confirm an installed version: {text:?}"
         );
+    }
+
+    /// While onboarding is showing, a running browser verification
+    /// covers the *whole* window (no sidebar to escape through) — the
+    /// precedence decision behind that, for every combination.
+    #[test]
+    fn onboarding_mode_verify_covers_the_full_scope() {
+        use super::{OnboardingMode, onboarding_mode};
+        assert_eq!(onboarding_mode(true, true, false), OnboardingMode::Page);
+        assert_eq!(onboarding_mode(true, true, true), OnboardingMode::Verify);
+        assert_eq!(onboarding_mode(true, false, true), OnboardingMode::Normal);
+        assert_eq!(onboarding_mode(false, true, true), OnboardingMode::Normal);
+        assert_eq!(onboarding_mode(false, false, false), OnboardingMode::Normal);
     }
 
     /// The onboarding demo mode (`Z95_DEMO_ONBOARDING=1`) shows the real
