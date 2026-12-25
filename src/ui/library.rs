@@ -70,6 +70,13 @@ impl App {
             self.settings_page(ui, p);
             return;
         }
+        // The tracked-games tab (sidebar entry below the watched
+        // folders) replaces the installed library list with the
+        // non-installed games being followed.
+        if self.show_tracked {
+            self.tracked_tab_page(ui, p);
+            return;
+        }
 
         let title = match &self.selected_folder {
             Some(f) => f

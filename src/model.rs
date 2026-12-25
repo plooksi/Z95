@@ -203,6 +203,243 @@ impl Game {
     }
 }
 
+/// A game the user wants to follow but has not installed (yet): a
+/// watch-list entry with no folder and therefore no installed version to
+/// compare against. Thread checks fill in `latest_version` exactly as
+/// they do for installed games; there is no "update available" verdict
+/// because nothing is installed to be behind. When the user installs the
+/// game they promote the entry (`Library::promote_watchlist`), which
+/// keeps the id and moves the thread data onto a normal `Game`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrackedGame {
+    pub id: u64,
+    pub name: String,
+    /// The F95Zone thread, e.g. https://f95zone.to/threads/some-game.12345/
+    /// Empty until the user pastes one or confirms a found link.
+    #[serde(default)]
+    pub thread_url: String,
+    /// Title of the thread as last seen on F95Zone.
+    #[serde(default)]
+    pub thread_title: String,
+    /// Version found on the thread the last time it was checked.
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    /// Unix timestamp (seconds) of the last successful check.
+    #[serde(default)]
+    pub last_checked: Option<u64>,
+
+    // Runtime-only state, never saved (mirrors `Game`'s).
+    #[serde(skip)]
+    pub busy: bool,
+    /// True while a thread-link search for this entry is in flight.
+    #[serde(skip)]
+    pub finding_link: bool,
+    /// The name an in-flight search was submitted under, so a blocked
+    /// search can be resumed in the embedded browser under the same name.
+    #[serde(skip)]
+    pub pending_search_name: Option<String>,
+    /// Version signal an in-flight search was submitted with. Tracked
+    /// games have no installed version, so this is always empty; it
+    /// exists so the shared check/search plumbing treats both entry
+    /// kinds identically. Runtime-only.
+    #[serde(skip)]
+    pub pending_search_version: Option<String>,
+    /// A thread-link suggestion from the finder, waiting for the user to
+    /// confirm it is really this game's thread before it is stored.
+    #[serde(skip)]
+    pub pending_thread_url: Option<String>,
+    #[serde(skip)]
+    pub pending_thread_title: Option<String>,
+    #[serde(skip)]
+    pub error: Option<String>,
+}
+
+impl TrackedGame {
+    /// Short status used in the tracked detail page. Mirrors the order of
+    /// `Game::status_text` minus the installed-version states.
+    pub fn status_text(&self) -> String {
+        if self.busy {
+            "Checking...".into()
+        } else if self.finding_link {
+            "Finding thread link...".into()
+        } else if self.pending_thread_url.is_some() {
+            "Thread found — confirm link".into()
+        } else if let Some(err) = &self.error {
+            format!("Error: {err}")
+        } else if self.thread_url.is_empty() {
+            "Needs thread URL".into()
+        } else if self.latest_version.is_none() {
+            "Not checked".into()
+        } else {
+            "Tracked".into()
+        }
+    }
+}
+
+/// The thread-check/search state the worker and verification plumbing
+/// operates on, shared by installed games (`Game`) and watch-list
+/// entries (`TrackedGame`) so a check, a find-link search and a browser
+/// verification work identically for both kinds. Implemented for both;
+/// the only behavioural differences are the ones spelled out per method.
+pub(crate) trait Checkable {
+    fn check_name(&self) -> &str;
+    fn check_thread_url(&self) -> &str;
+    fn set_check_thread_url(&mut self, url: String);
+    fn set_check_thread_title(&mut self, title: String);
+    fn set_check_latest_version(&mut self, version: Option<String>);
+    fn set_check_last_checked(&mut self, ts: u64);
+    fn check_busy(&self) -> bool;
+    fn set_check_busy(&mut self, busy: bool);
+    fn check_finding_link(&self) -> bool;
+    fn set_check_finding_link(&mut self, finding: bool);
+    fn set_pending_search(&mut self, name: String, version: String);
+    fn take_pending_search_name(&mut self) -> Option<String>;
+    fn take_pending_search_version(&mut self) -> Option<String>;
+    fn set_pending_thread(&mut self, url: String, title: String);
+    fn take_pending_thread(&mut self) -> Option<(String, String)>;
+    fn clear_pending_thread(&mut self);
+    fn set_check_error(&mut self, error: Option<String>);
+    /// Version signal a find-link search falls back to when the calling
+    /// form typed none: the installed version for a `Game`, empty for a
+    /// `TrackedGame` (nothing is installed).
+    fn search_version_fallback(&self) -> String;
+    /// Whether starting a thread check is refused outright (an
+    /// onboarding-skipped `Game`); tracked entries are never paused.
+    fn check_paused(&self) -> bool;
+}
+
+impl Checkable for Game {
+    fn check_name(&self) -> &str {
+        &self.name
+    }
+    fn check_thread_url(&self) -> &str {
+        &self.thread_url
+    }
+    fn set_check_thread_url(&mut self, url: String) {
+        self.thread_url = url;
+    }
+    fn set_check_thread_title(&mut self, title: String) {
+        self.thread_title = title;
+    }
+    fn set_check_latest_version(&mut self, version: Option<String>) {
+        self.latest_version = version;
+    }
+    fn set_check_last_checked(&mut self, ts: u64) {
+        self.last_checked = Some(ts);
+    }
+    fn check_busy(&self) -> bool {
+        self.busy
+    }
+    fn set_check_busy(&mut self, busy: bool) {
+        self.busy = busy;
+    }
+    fn check_finding_link(&self) -> bool {
+        self.finding_link
+    }
+    fn set_check_finding_link(&mut self, finding: bool) {
+        self.finding_link = finding;
+    }
+    fn set_pending_search(&mut self, name: String, version: String) {
+        self.pending_search_name = Some(name);
+        self.pending_search_version = Some(version);
+    }
+    fn take_pending_search_name(&mut self) -> Option<String> {
+        self.pending_search_name.take()
+    }
+    fn take_pending_search_version(&mut self) -> Option<String> {
+        self.pending_search_version.take()
+    }
+    fn set_pending_thread(&mut self, url: String, title: String) {
+        self.pending_thread_url = Some(url);
+        self.pending_thread_title = Some(title);
+    }
+    fn take_pending_thread(&mut self) -> Option<(String, String)> {
+        Some((
+            self.pending_thread_url.take()?,
+            self.pending_thread_title.take()?,
+        ))
+    }
+    fn clear_pending_thread(&mut self) {
+        self.pending_thread_url = None;
+        self.pending_thread_title = None;
+    }
+    fn set_check_error(&mut self, error: Option<String>) {
+        self.error = error;
+    }
+    fn search_version_fallback(&self) -> String {
+        self.installed_version.clone()
+    }
+    fn check_paused(&self) -> bool {
+        self.fetch_paused()
+    }
+}
+
+impl Checkable for TrackedGame {
+    fn check_name(&self) -> &str {
+        &self.name
+    }
+    fn check_thread_url(&self) -> &str {
+        &self.thread_url
+    }
+    fn set_check_thread_url(&mut self, url: String) {
+        self.thread_url = url;
+    }
+    fn set_check_thread_title(&mut self, title: String) {
+        self.thread_title = title;
+    }
+    fn set_check_latest_version(&mut self, version: Option<String>) {
+        self.latest_version = version;
+    }
+    fn set_check_last_checked(&mut self, ts: u64) {
+        self.last_checked = Some(ts);
+    }
+    fn check_busy(&self) -> bool {
+        self.busy
+    }
+    fn set_check_busy(&mut self, busy: bool) {
+        self.busy = busy;
+    }
+    fn check_finding_link(&self) -> bool {
+        self.finding_link
+    }
+    fn set_check_finding_link(&mut self, finding: bool) {
+        self.finding_link = finding;
+    }
+    fn set_pending_search(&mut self, name: String, version: String) {
+        self.pending_search_name = Some(name);
+        self.pending_search_version = Some(version);
+    }
+    fn take_pending_search_name(&mut self) -> Option<String> {
+        self.pending_search_name.take()
+    }
+    fn take_pending_search_version(&mut self) -> Option<String> {
+        self.pending_search_version.take()
+    }
+    fn set_pending_thread(&mut self, url: String, title: String) {
+        self.pending_thread_url = Some(url);
+        self.pending_thread_title = Some(title);
+    }
+    fn take_pending_thread(&mut self) -> Option<(String, String)> {
+        Some((
+            self.pending_thread_url.take()?,
+            self.pending_thread_title.take()?,
+        ))
+    }
+    fn clear_pending_thread(&mut self) {
+        self.pending_thread_url = None;
+        self.pending_thread_title = None;
+    }
+    fn set_check_error(&mut self, error: Option<String>) {
+        self.error = error;
+    }
+    fn search_version_fallback(&self) -> String {
+        String::new()
+    }
+    fn check_paused(&self) -> bool {
+        false
+    }
+}
+
 /// On-disk library format version. Bump only for breaking changes;
 /// additive fields migrate via `#[serde(default)]` without a bump.
 pub(crate) const LIBRARY_SCHEMA_VERSION: u32 = 1;
@@ -251,6 +488,12 @@ pub struct Library {
     pub forced: Vec<PathBuf>,
     #[serde(default)]
     pub games: Vec<Game>,
+    /// Watch-list entries: games the user follows but has not installed
+    /// (see `TrackedGame`). Kept in library order (sorted by name, like
+    /// `games`); ids come from the same monotonic counter as installed
+    /// games, so an id always names exactly one entry of either kind.
+    #[serde(default)]
+    pub watchlist: Vec<TrackedGame>,
     /// Runtime-only: non-game folders already reported as skipped (see
     /// `looks_like_game`), so scans every few seconds don't re-toast the
     /// same folders. Cleared per-folder when it later gains a game marker
@@ -269,6 +512,7 @@ impl Default for Library {
             ignored_created: Vec::new(),
             forced: Vec::new(),
             games: Vec::new(),
+            watchlist: Vec::new(),
             skipped_reported: Vec::new(),
         }
     }
@@ -395,6 +639,26 @@ impl Library {
         if dropped > 0 {
             eprintln!("z95: dropped {dropped} malformed game record(s) from the library file");
         }
+        let mut watchlist = Vec::new();
+        let mut dropped_watch = 0usize;
+        if let Some(items) = value.get("watchlist").and_then(|v| v.as_array()) {
+            for item in items {
+                match serde_json::from_value::<TrackedGame>(item.clone()) {
+                    Ok(entry) => watchlist.push(entry),
+                    Err(e) => {
+                        dropped_watch += 1;
+                        eprintln!(
+                            "z95: dropping malformed watch-list record in library file: {e}"
+                        );
+                    }
+                }
+            }
+        }
+        if dropped_watch > 0 {
+            eprintln!(
+                "z95: dropped {dropped_watch} malformed watch-list record(s) from the library file"
+            );
+        }
         Self {
             schema_version: value
                 .get("schema_version")
@@ -419,6 +683,7 @@ impl Library {
                 .unwrap_or_default(),
             forced: paths(value, "forced"),
             games,
+            watchlist,
             skipped_reported: Vec::new(),
         }
     }
@@ -446,7 +711,13 @@ impl Library {
         self.ignored_created.sort_unstable();
         self.ignored_created.dedup();
 
-        let mut max_id = self.games.iter().map(|g| g.id).max().unwrap_or(0);
+        let mut max_id = self
+            .games
+            .iter()
+            .map(|g| g.id)
+            .chain(self.watchlist.iter().map(|g| g.id))
+            .max()
+            .unwrap_or(0);
         self.next_game_id = self.next_game_id.max(max_id.saturating_add(1)).max(1);
         let mut seen_ids: Vec<u64> = Vec::new();
         let mut seen_folders: Vec<PathBuf> = Vec::new();
@@ -469,6 +740,19 @@ impl Library {
             }
             seen_ids.push(game.id);
         }
+        // Watch-list ids share the games' id space (an id must name at
+        // most one entry of either kind, or a check result could land on
+        // the wrong one): a zero/duplicate id here is reassigned the
+        // same way.
+        for entry in &mut self.watchlist {
+            if entry.id == 0 || seen_ids.contains(&entry.id) {
+                entry.id = self.next_game_id;
+                self.next_game_id = self.next_game_id.saturating_add(1);
+                max_id = max_id.max(entry.id);
+            }
+            seen_ids.push(entry.id);
+        }
+        self.watchlist.sort_by_key(|a| a.name.to_lowercase());
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -490,7 +774,13 @@ impl Library {
     /// highest-id game cannot recycle its id onto a new admission while
     /// an in-flight check result addressed to the old id still exists.
     fn next_id(&mut self) -> u64 {
-        let max_live = self.games.iter().map(|g| g.id).max().unwrap_or(0);
+        let max_live = self
+            .games
+            .iter()
+            .map(|g| g.id)
+            .chain(self.watchlist.iter().map(|g| g.id))
+            .max()
+            .unwrap_or(0);
         self.next_game_id = self
             .next_game_id
             .max(max_live.saturating_add(1))
@@ -536,6 +826,82 @@ impl Library {
             self.forced.retain(|p| !paths_equal(p, &game.folder));
             self.skipped_reported.retain(|p| !paths_equal(p, &game.folder));
         }
+    }
+
+    /// Adds a watch-list entry (a game that is not installed) and returns
+    /// its fresh id. `thread_url` must already be validated by the
+    /// caller; empty is fine (the user can find the link later).
+    pub fn add_watchlist_entry(&mut self, name: String, thread_url: String) -> u64 {
+        let id = self.next_id();
+        self.watchlist.push(TrackedGame {
+            id,
+            name,
+            thread_url,
+            thread_title: String::new(),
+            latest_version: None,
+            last_checked: None,
+            busy: false,
+            finding_link: false,
+            pending_search_name: None,
+            pending_search_version: None,
+            pending_thread_url: None,
+            pending_thread_title: None,
+            error: None,
+        });
+        self.watchlist.sort_by_key(|a| a.name.to_lowercase());
+        id
+    }
+
+    /// Removes a watch-list entry. Unlike `forget_game`, nothing is put
+    /// on the ignored list: there is no folder a rescan could re-admit,
+    /// so stopping tracking is simply deleting the entry.
+    pub fn forget_watchlist_entry(&mut self, id: u64) {
+        self.watchlist.retain(|g| g.id != id);
+    }
+
+    /// Promotes a watch-list entry to an installed game at `folder` (the
+    /// actual game folder the user picked): the entry keeps its id and
+    /// thread data, the installed version is guessed from the folder
+    /// name (unconfirmed, so onboarding/the details pane asks about it
+    /// like any other new game), and the watch-list entry is removed.
+    /// Returns the promoted entry's id — unchanged — or `None` when
+    /// there is no such entry or an installed game already sits at
+    /// `folder` (the caller reports that; nothing is mutated then).
+    pub fn promote_watchlist_entry(&mut self, id: u64, folder: &Path) -> Option<u64> {
+        if self.games.iter().any(|g| paths_equal(&g.folder, folder)) {
+            return None;
+        }
+        let pos = self.watchlist.iter().position(|g| g.id == id)?;
+        let entry = self.watchlist.remove(pos);
+        // The picked folder is a game folder now: an earlier ignore/skip
+        // decision about it must not keep it out of scans.
+        self.ignored.retain(|p| !paths_equal(p, folder));
+        self.skipped_reported.retain(|p| !paths_equal(p, folder));
+        let (_, version) = parse_folder_name(&folder_name(folder));
+        self.games.push(Game {
+            id: entry.id,
+            name: entry.name,
+            folder: folder.to_path_buf(),
+            created: created_secs(folder),
+            thread_url: entry.thread_url,
+            thread_title: entry.thread_title,
+            installed_version: version.unwrap_or_default(),
+            latest_version: entry.latest_version,
+            last_checked: entry.last_checked,
+            version_confirmed: false,
+            onboarding_skipped: false,
+            folder_fingerprint: folder_fingerprint(folder),
+            update_suspected: false,
+            busy: false,
+            finding_link: false,
+            pending_search_name: None,
+            pending_search_version: None,
+            pending_thread_url: None,
+            pending_thread_title: None,
+            error: None,
+        });
+        self.games.sort_by_key(|g| g.name.to_lowercase());
+        Some(entry.id)
     }
 
     /// The subfolders of watched folders that look like neither games nor
@@ -1744,6 +2110,27 @@ pub(crate) fn test_game(id: u64, confirmed: bool, skipped: bool) -> Game {
     }
 }
 
+/// A `TrackedGame` fixture for tests in other modules (ui rendering):
+/// named `game{id}` with a thread URL and nothing checked yet.
+#[cfg(test)]
+pub(crate) fn test_tracked_game(id: u64) -> TrackedGame {
+    TrackedGame {
+        id,
+        name: format!("game{id}"),
+        thread_url: "https://f95zone.to/threads/game.1/".into(),
+        thread_title: String::new(),
+        latest_version: None,
+        last_checked: None,
+        busy: false,
+        finding_link: false,
+        pending_search_name: None,
+        pending_search_version: None,
+        pending_thread_url: None,
+        pending_thread_title: None,
+        error: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2468,5 +2855,87 @@ mod tests {
         assert!(looks_like_game(&case("renpy-rpa")));
         file(&case("shell-launcher"), "start.sh");
         assert!(looks_like_game(&case("shell-launcher")));
+    }
+
+    #[test]
+    fn watchlist_entries_round_trip_and_share_the_id_space() {
+        // Loading a file with no `watchlist` key (every pre-watchlist
+        // library) yields an empty list, not an error.
+        let lib = Library::from_json_value(&serde_json::json!({"games": []}));
+        assert!(lib.watchlist.is_empty());
+
+        let mut library = Library::default();
+        let tracked_id = library.add_watchlist_entry(
+            "Wanted Game".into(),
+            "https://f95zone.to/threads/wanted.9/".into(),
+        );
+        assert_eq!(library.watchlist.len(), 1);
+        assert_eq!(library.watchlist[0].id, tracked_id);
+        // The next installed-game admission must not reuse the tracked
+        // id (scan allocates via the same counter).
+        assert_ne!(library.next_id(), tracked_id);
+
+        // Serialising and reloading keeps the entry.
+        let value = serde_json::to_value(&library).unwrap();
+        let reloaded = Library::from_json_value(&value);
+        assert_eq!(reloaded.watchlist.len(), 1);
+        assert_eq!(reloaded.watchlist[0].name, "Wanted Game");
+        assert_eq!(reloaded.watchlist[0].thread_url, "https://f95zone.to/threads/wanted.9/");
+    }
+
+    #[test]
+    fn duplicate_ids_across_games_and_watchlist_are_reassigned() {
+        // A hand-edited file giving a watch-list entry an installed
+        // game's id: the entry keeps living, under a fresh id.
+        let mut tracked = crate::model::test_tracked_game(3);
+        tracked.name = "Tracked".into();
+        let doc = serde_json::json!({
+            "games": [test_game(3, true, false)],
+            "watchlist": [serde_json::to_value(&tracked).unwrap()],
+        });
+        let mut library = Library::from_json_value(&doc);
+        library.sanitize_loaded();
+        assert_eq!(library.games.len(), 1);
+        assert_eq!(library.watchlist.len(), 1);
+        assert_ne!(library.watchlist[0].id, library.games[0].id);
+        assert!(library.next_game_id > library.watchlist[0].id);
+    }
+
+    #[test]
+    fn promoting_a_watchlist_entry_keeps_its_thread_data() {
+        let temp = TempWatched::new("promote");
+        let folder = temp.root.join("Some_Game-v1.2");
+        fs::create_dir_all(&folder).unwrap();
+
+        let mut library = Library::default();
+        let id = library.add_watchlist_entry(
+            "Some Game".into(),
+            "https://f95zone.to/threads/some.9/".into(),
+        );
+        library.watchlist[0].thread_title = "Some Game [v1.3]".into();
+        library.watchlist[0].latest_version = Some("v1.3".into());
+        // A stale ignore decision on the folder must not survive.
+        library.ignored.push(folder.clone());
+
+        // Unknown id and already-installed folder both refuse cleanly.
+        assert_eq!(library.promote_watchlist_entry(999, &folder), None);
+        let promoted = library.promote_watchlist_entry(id, &folder);
+        assert_eq!(promoted, Some(id), "promotion keeps the entry's id");
+        assert!(library.watchlist.is_empty());
+        assert_eq!(library.games.len(), 1);
+        let game = &library.games[0];
+        assert_eq!(game.thread_url, "https://f95zone.to/threads/some.9/");
+        assert_eq!(game.thread_title, "Some Game [v1.3]");
+        assert_eq!(game.latest_version.as_deref(), Some("v1.3"));
+        assert_eq!(game.installed_version, "v1.2", "version guessed from the folder");
+        assert!(!game.version_confirmed, "promotion does not confirm the version");
+        assert!(!library.ignored.contains(&folder));
+
+        // Promoting a second entry onto the same folder refuses and
+        // leaves both entries untouched.
+        let other = library.add_watchlist_entry("Other".into(), String::new());
+        assert_eq!(library.promote_watchlist_entry(other, &folder), None);
+        assert_eq!(library.watchlist.len(), 1);
+        assert_eq!(library.games.len(), 1);
     }
 }

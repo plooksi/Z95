@@ -1,4 +1,6 @@
-//! The left navigation pane: library filters, watched folders, Settings entry.
+//! The left navigation pane: library filters, watched folders, the
+//! tracked-games tab entry (non-installed games being followed),
+//! Settings entry.
 
 use std::path::PathBuf;
 
@@ -19,24 +21,30 @@ impl App {
 
         let width = ui.available_width();
         let mut new_filter: Option<Option<PathBuf>> = None;
-        let all_selected = self.selected_folder.is_none() && !self.settings_open;
+        let mut open_tracked_tab = false;
+        let all_selected = self.selected_folder.is_none()
+            && !self.settings_open
+            && !self.show_tracked;
         if widgets::nav_item(ui, p, icons::folder(), "All games", all_selected, width).clicked() {
             new_filter = Some(None);
         }
 
         ui.add_space(14.0);
+
+        let mut to_remove: Option<PathBuf> = None;
+        // Watched folders and tracked games share one scrolling column
+        // (tracked below the folders), so neither list can overflow
+        // down over the pinned Settings item at the pane bottom, whatever
+        // the pane height.
+        let lists_scroll_h = (ui.available_height() - 70.0).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt("nav-lists")
+            .max_height(lists_scroll_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.label(RichText::new("Watched folders").small().color(p.text_secondary));
         ui.add_space(4.0);
 
-        let mut to_remove: Option<PathBuf> = None;
-        // The folder list scrolls: with many watched folders it must not
-        // overflow down over the pinned Settings item at the pane bottom.
-        let folder_scroll_h = (ui.available_height() - 70.0).max(60.0);
-        egui::ScrollArea::vertical()
-            .id_salt("nav-folders")
-            .max_height(folder_scroll_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
         if self.library.folders.is_empty() {
             ui.label(RichText::new("No folders yet. Use Add folder to start.").color(p.text_secondary));
         }
@@ -72,6 +80,34 @@ impl App {
                 }
             });
         }
+
+        ui.add_space(14.0);
+        // One tab for every tracked (not installed) game — the list
+        // itself lives in the central pane, like "All games" (see
+        // `ui::watchlist`); the sidebar only carries the destination,
+        // with the count so its contents are visible at a glance.
+        let tracked_label = if self.library.watchlist.is_empty() {
+            "Tracked games".to_string()
+        } else {
+            format!("Tracked games ({})", self.library.watchlist.len())
+        };
+        let tracked_selected = !self.settings_open && self.show_tracked;
+        if widgets::nav_item(
+            ui,
+            p,
+            icons::bookmark(),
+            &tracked_label,
+            tracked_selected,
+            ui.available_width(),
+        )
+        .on_hover_text(
+            "Games you follow before installing them — Z95 watches their \
+             F95Zone threads and records the latest version",
+        )
+        .clicked()
+        {
+            open_tracked_tab = true;
+        }
             });
 
         if let Some(folder) = to_remove {
@@ -85,6 +121,11 @@ impl App {
         if let Some(filter) = new_filter {
             self.selected_folder = filter;
             self.settings_open = false;
+            self.selected_tracked = None;
+            self.show_tracked = false;
+        }
+        if open_tracked_tab {
+            self.select_tracked_tab();
         }
 
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
