@@ -58,11 +58,7 @@ impl App {
         ui.add(
             egui::Label::new(
                 RichText::new(
-                    "Follow games you haven't installed yet: Z95 watches their F95Zone \
-                     threads and records the latest version, so you can see what's \
-                     current before you download. Once you've installed one, select \
-                     it here and choose “Mark as installed” in its details to start \
-                     comparing versions against your copy.",
+                    "Games you haven't installed yet. Z95 watches their threads for new versions.",
                 )
                 .small()
                 .color(p.text_secondary),
@@ -92,14 +88,11 @@ impl App {
                 true,
                 any_fetchable,
             )
-            .on_hover_text("Fetch the latest version of every tracked game that has a thread link")
             .clicked()
             {
                 check_all_requested = true;
             }
-            if widgets::button(ui, p, icons::bookmark(), "Track a game", false, true)
-                .on_hover_text("Follow another game you haven't installed yet")
-                .clicked()
+            if widgets::button(ui, p, icons::bookmark(), "Track a game", false, true).clicked()
             {
                 form_action = Some(!self.watch_add_open);
             }
@@ -109,20 +102,11 @@ impl App {
         if self.watch_add_open {
             widgets::card_frame(p, egui::Margin::same(12)).show(ui, |ui| {
                 ui.label(RichText::new("Track a game").strong());
-                ui.label(
-                    RichText::new(
-                        "Add a game you want to follow before installing it. A thread URL \
-                         lets Z95 watch it for new versions right away; leave it empty \
-                         and find the link later from the game's details.",
-                    )
-                    .small()
-                    .color(p.text_secondary),
-                );
                 ui.add_space(8.0);
                 ui.label(RichText::new("Game name").small().color(p.text_secondary));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.watch_add_name)
-                        .hint_text("Name (as on F95Zone)")
+                        .hint_text("Any name you like")
                         .desired_width(420.0),
                 );
                 ui.add_space(4.0);
@@ -165,16 +149,9 @@ impl App {
         let mut open_page: Option<u64> = None;
 
         if self.library.watchlist.is_empty() {
-            ui.label(
-                RichText::new(
-                    "No tracked games yet. Use “Track a game” above to follow a game \
-                     you haven't installed.",
-                )
-                .color(p.text_secondary),
-            );
+            ui.label(RichText::new("No tracked games yet.").color(p.text_secondary));
         } else {
             let entries = self.library.watchlist.clone();
-            let selected = self.selected_tracked;
             egui::ScrollArea::vertical()
                 .id_salt("tracked-list")
                 .auto_shrink([false, true])
@@ -261,13 +238,6 @@ impl App {
                                     },
                                 );
                             });
-                            if selected == Some(entry.id) {
-                                ui.label(
-                                    RichText::new("Selected — editing in the details pane")
-                                        .small()
-                                        .color(p.accent_text),
-                                );
-                            }
                         });
                         ui.add_space(8.0);
                     }
@@ -277,7 +247,7 @@ impl App {
         if check_all_requested && self.check_all_tracked() == 0 {
             self.notify(
                 Severity::Info,
-                "No tracked games with a thread URL to check — add a link on a tracked game's details",
+                "No tracked games with a thread URL to check.",
             );
         }
         match form_action {
@@ -354,11 +324,7 @@ impl App {
                 let width = ui.available_width();
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "Not installed yet — following its thread for the latest \
-                             version. Mark it installed once you have it, to start \
-                             comparing against your copy.",
-                        )
+                        RichText::new("Not installed yet.")
                         .small()
                         .color(p.text_secondary),
                     )
@@ -461,16 +427,6 @@ impl App {
                 if let Some(ts) = entry.last_checked {
                     info_row(ui, p, "Last checked", &time_ago(ts));
                 }
-                if let Some(latest) = &entry.latest_version {
-                    ui.label(
-                        RichText::new(format!(
-                            "Latest version on the thread: {}",
-                            display_version(latest)
-                        ))
-                        .color(p.accent_text),
-                    );
-                }
-
                 ui.add_space(16.0);
                 ui.separator();
                 ui.add_space(8.0);
@@ -485,7 +441,7 @@ impl App {
                     false,
                     true,
                 )
-                .on_hover_text("Pick the installed game folder — this entry becomes a normal installed game")
+                .on_hover_text("Pick the game folder")
                 .clicked()
                 {
                     action = Some(TrackedAction::Promote);
