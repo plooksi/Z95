@@ -100,10 +100,6 @@ impl App {
             tracked_selected,
             ui.available_width(),
         )
-        .on_hover_text(
-            "Games you follow before installing them — Z95 watches their \
-             F95Zone threads and records the latest version",
-        )
         .clicked()
         {
             open_tracked_tab = true;
