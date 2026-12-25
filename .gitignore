@@ -12,7 +12,3 @@ licenses.raw.json
 *.tmp-*
 # Don't distribute webviewer2loader.dll or other build requirement dlls.
 *.dll
-# Exception: the official x64 WebView2 loader embedded into GNU-target
-# builds (see src/webview2_loader.rs) — a fresh checkout must be able to
-# build the GNU target, which include_bytes!s exactly this one file.
-!assets/webview2loader/WebView2Loader.dll

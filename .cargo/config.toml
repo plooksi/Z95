@@ -1,70 +1,35 @@
-# Build configuration for a standalone `x86_64-pc-windows-gnu` executable.
+# Build configuration for the standalone `x86_64-pc-windows-msvc`
+# executable — the only supported Windows target (the former GNU
+# target and its MinGW-static-linking treatment were removed when the
+# project went MSVC-only).
 #
-# Building with `--target x86_64-pc-windows-gnu` must produce a `z95.exe`
-# that runs on a generic 64-bit Windows machine (Windows 10 1809+ /
-# Windows 11, which is also the floor for the WebView2 Runtime) without
-# needing a MinGW installation. The stock GNU target is dynamically linked
-# against the MinGW runtime (`libgcc_s_seh-1.dll`, `libstdc++-6.dll`,
-# `libwinpthread-1.dll`), none of which exist on a clean Windows install,
-# so the flags below fold that runtime into the executable instead:
-#
-# * `-C target-feature=+crt-static` -- the Rust-level switch: every crate
-#   built for this target (std included) links the C/MinGW runtime
-#   statically. It must agree across the whole build, which is why it
-#   lives here rather than only on the final link.
-# * `-static` / `-static-libgcc` / `-static-libstdc++` -- passed to the
-#   GCC linker driver at the final link, so any C/C++ dependency the
-#   driver pulls in (libgcc unwind, libstdc++, libwinpthread) is also
-#   taken from the static archives. `build.rs` repeats these as
-#   `rustc-link-arg`s so they still apply if a caller's `RUSTFLAGS`
-#   environment variable overrides this file's rustflags.
-# * `-C target-cpu=x86-64` -- pin the *baseline* x86-64 instruction set.
-#   This is the rustc default for the target, but stating it guards
-#   against a host/user-level `-C target-cpu=native`, which would make
-#   the binary fault on any machine without the build host's CPU features.
-# * Subsystem version 6.0 -- the first x64 Windows release (Vista /
-#   Server 2008) and the version the MSVC link defaults to. GNU ld
-#   otherwise stamps 5.2 (XP x64), which makes the loader apply
-#   pre-Vista compatibility behaviour to the process.
-#
-# What stays dynamic, deliberately: Windows system DLLs and the
-# Universal CRT (`api-ms-win-crt-*` / `ucrtbase`, inbox on Windows 10+).
-# Those are part of Windows on every supported machine.
-#
-# The remaining non-system dependency of a GNU build was
-# `WebView2Loader.dll`: `webview2-com-sys` links its MSVC static loader
-# only for `target_env = "msvc"` and emits a hard import of that DLL for
-# GNU, so the process died with STATUS_DLL_NOT_FOUND before `main` on
-# any machine without the DLL next to the exe. The definitions in
-# `src/webview2_loader.rs` replace that import with a runtime load (see
-# that module).
-#
-# The MSVC target below gets the same treatment in miniature: its
-# default dynamic CRT makes the exe import `VCRUNTIME140.dll` (and
+# Building with `--target x86_64-pc-windows-msvc` must produce a
+# `z95.exe` that runs on a generic 64-bit Windows machine (Windows
+# 10 1809+ / Windows 11, which is also the floor for the WebView2
+# Runtime) with nothing to pre-install. The MSVC target's default
+# dynamic CRT makes the exe import `VCRUNTIME140.dll` (and
 # `VCRUNTIME140_1.dll` via C++ deps), which a clean Windows install
 # does not provide — only the VC++ redistributable does.
 # `+crt-static` links the CRT statically (/MT) — verified imports of
-# the resulting exe are Windows system DLLs only. No GCC-style
-# link args are needed (or accepted) there; `build.rs`'s hard-coded
-# GNU link args are likewise GNU-only.
+# the resulting exe are Windows system DLLs only. (The Universal CRT
+# it leaves dynamic is inbox on Windows 10+.) `build.rs`'s link
+# arguments are likewise MSVC-only (rc.exe resource compilation).
 #
-# A global `build.target` is deliberately *not* set in either case, so
-# plain `cargo build` keeps using the host toolchain.
+# * `-C target-cpu=x86-64` -- pin the *baseline* x86-64 instruction
+#   set. This is the rustc default for the target, but stating it
+#   guards against a host/user-level `-C target-cpu=native`, which
+#   would make the binary fault on any machine without the build
+#   host's CPU features.
 
-[target.x86_64-pc-windows-gnu]
-rustflags = [
-    "-C", "target-feature=+crt-static",
-    "-C", "target-cpu=x86-64",
-    "-C", "link-arg=-static",
-    "-C", "link-arg=-static-libgcc",
-    "-C", "link-arg=-static-libstdc++",
-    "-C", "link-arg=-Wl,--major-subsystem-version=6",
-    "-C", "link-arg=-Wl,--minor-subsystem-version=0",
-]
+# `build.target` defaults every cargo invocation in this repo to the
+# MSVC triple, so an accidental plain `cargo build` cannot silently
+# produce a GNU-target exe. It still requires an MSVC-capable
+# toolchain (e.g. `cargo +stable-x86_64-pc-windows-msvc ...`, or an
+# MSVC host default) and the Visual Studio Build Tools; an explicit
+# `--target` on the command line overrides this default.
+[build]
+target = "x86_64-pc-windows-msvc"
 
-# MSVC (primary release target): static CRT only — see the header notes.
-# No `-static`/`-Wl,...` arguments: those are GCC-driver flags that
-# link.exe rejects. Baseline CPU is pinned for the same reason as GNU.
 [target.x86_64-pc-windows-msvc]
 rustflags = [
     "-C", "target-feature=+crt-static",

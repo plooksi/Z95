@@ -32,8 +32,6 @@ mod system;
 mod theme;
 mod ui;
 mod webview;
-#[cfg(all(windows, target_env = "gnu", target_arch = "x86_64"))]
-mod webview2_loader;
 mod widgets;
 mod worker;
 
