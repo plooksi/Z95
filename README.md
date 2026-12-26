@@ -61,7 +61,7 @@ Rust with eframe/egui (immediate-mode UI). All network work runs on one backgrou
 
 ### Folder detection
 
-Each watched folder is scanned every few seconds. An immediate subfolder is admitted as a game when it contains game markers (a launcher executable, `package.json`, or engine data such as Ren'Py, RPGMaker, or Unity folders). A subfolder that is not itself a game but contains a game one to three levels down (for example `Little Braver\LittleBraver\Game.exe` or `...\game_data\Game.exe`) resolves to the nested folder; several nested games become separate entries. Folders that fail detection are listed once and can be confirmed as games or skipped permanently. Renamed folders are matched back to their existing entry by creation time. A game whose folder disappears is removed, unless its watched root is temporarily unreadable, in which case its data is kept.
+Each watched folder is scanned every few seconds. An immediate subfolder is admitted as a game when it contains game markers (a launcher executable, `package.json`, or engine data such as Ren'Py, RPGMaker, or Unity folders). A subfolder that is not itself a game but contains a game one to three levels down (for example `...\game_data\Game.exe`) resolves to the nested folder; several nested games become separate entries. Folders that fail detection are listed once and can be confirmed as games or skipped permanently. Renamed folders are matched back to their existing entry by creation time. A game whose folder disappears is removed, unless its watched root is temporarily unreadable, in which case its data is kept.
 
 ### Update checking
 
