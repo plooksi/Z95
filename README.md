@@ -73,7 +73,7 @@ A game's name is its display name. It does not have to match the F95Zone thread 
 
 ### Tracked games
 
-Tracked games are stored in the same `library.json` as installed games, under `watchlist`, and share the same id counter. A tracked entry has a name and optionally a thread URL, but no folder and no installed version, so checks only record the latest version found on the thread. **Mark as installed** asks you to pick the game folder; the entry keeps its id and thread data, becomes a normal game, and its installed version is guessed from the folder name and left unconfirmed for you to check.
+Tracked games are stored in the same `library.json` as installed games, under `watchlist`, and share the same id counter. A tracked entry has a name (any name you like) and optionally a thread URL and a current version. Checks record the latest version found on the thread. With a current version set, a newer latest version counts as an update and is included in the batch-check summary toast, like installed games. **Mark as installed** asks you to pick the game folder; the entry keeps its id and thread data and becomes a normal game. Its recorded current version becomes the installed version (confirmed); without one, the installed version is guessed from the folder name and left unconfirmed for you to check.
 
 ### Embedded browser verification
 
