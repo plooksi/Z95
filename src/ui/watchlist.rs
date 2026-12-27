@@ -107,7 +107,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.watch_add_name)
                         .hint_text("Any name you like")
-                        .desired_width(420.0),
+                        .desired_width(f32::INFINITY),
                 );
                 ui.add_space(4.0);
                 ui.label(
@@ -118,7 +118,7 @@ impl App {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.watch_add_url)
                         .hint_text("https://f95zone.to/threads/…")
-                        .desired_width(420.0),
+                        .desired_width(f32::INFINITY),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -158,86 +158,43 @@ impl App {
                 .show(ui, |ui| {
                     for entry in &entries {
                         widgets::card_frame(p, egui::Margin::same(12)).show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                // Buttons on the right: Check/Find link, Details, Game page.
-                                let text_w = (ui.available_width() - 320.0).max(120.0);
-                                ui.vertical(|ui| {
-                                    ui.set_width(text_w);
-                                    fitted_label(
+                            // Wide cards put the buttons on the right;
+                            // narrow ones (minimum window width with the
+                            // details pane open) stack them below the
+                            // text instead of overflowing the card.
+                            let avail = ui.available_width();
+                            if avail >= 560.0 {
+                                ui.horizontal(|ui| {
+                                    let text_w = (avail - 340.0).max(140.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_width(text_w);
+                                        tracked_row_texts(ui, p, entry, text_w);
+                                    });
+                                    tracked_row_buttons(
                                         ui,
-                                        &entry.name,
-                                        FontId::proportional(14.0),
-                                        p.text,
-                                        text_w,
+                                        p,
+                                        entry,
                                         true,
+                                        &mut select,
+                                        &mut check,
+                                        &mut find_link,
+                                        &mut open_page,
                                     );
-                                    let (line, color) = if entry.error.is_some() {
-                                        (entry.status_text(), p.error)
-                                    } else if let Some(latest) = &entry.latest_version {
-                                        (
-                                            format!("Latest {}", display_version(latest)),
-                                            p.accent_text,
-                                        )
-                                    } else {
-                                        (entry.status_text(), p.text_secondary)
-                                    };
-                                    fitted_label(ui, &line, FONT_SMALL, color, text_w, false);
                                 });
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if widgets::button(
-                                            ui,
-                                            p,
-                                            icons::open(),
-                                            "Game page",
-                                            false,
-                                            !entry.thread_url.is_empty(),
-                                        )
-                                        .clicked()
-                                        {
-                                            open_page = Some(entry.id);
-                                        }
-                                        if widgets::button_text(ui, p, "Details", false, true)
-                                            .clicked()
-                                        {
-                                            select = Some(entry.id);
-                                        }
-                                        if entry.busy {
-                                            let _ = widgets::button_spinner(ui, p, "Checking...");
-                                        } else if entry.thread_url.is_empty() {
-                                            let label = if entry.finding_link {
-                                                "Finding..."
-                                            } else {
-                                                "Find link"
-                                            };
-                                            if widgets::button(
-                                                ui,
-                                                p,
-                                                icons::search(),
-                                                label,
-                                                false,
-                                                !entry.finding_link,
-                                            )
-                                            .clicked()
-                                            {
-                                                find_link = Some((entry.id, entry.name.clone()));
-                                            }
-                                        } else if widgets::button(
-                                            ui,
-                                            p,
-                                            icons::arrow_clockwise(),
-                                            "Check",
-                                            false,
-                                            !entry.finding_link,
-                                        )
-                                        .clicked()
-                                        {
-                                            check = Some(entry.id);
-                                        }
-                                    },
+                            } else {
+                                tracked_row_texts(ui, p, entry, avail);
+                                ui.add_space(4.0);
+                                tracked_row_buttons(
+                                    ui,
+                                    p,
+                                    entry,
+                                    false,
+                                    &mut select,
+                                    &mut check,
+                                    &mut find_link,
+                                    &mut open_page,
                                 );
-                            });
+                            }
                         });
                         ui.add_space(8.0);
                     }
@@ -335,6 +292,7 @@ impl App {
 
                 labeled_field(ui, p, "Display name", &mut self.edit.name);
                 labeled_field(ui, p, "F95Zone thread URL", &mut self.edit.url);
+                labeled_field(ui, p, "Current version", &mut self.edit.version);
 
                 let can_find = !entry.busy
                     && !entry.finding_link
@@ -372,7 +330,8 @@ impl App {
                 }
 
                 let dirty = self.edit.name.trim() != entry.name
-                    || self.edit.url.trim() != entry.thread_url;
+                    || self.edit.url.trim() != entry.thread_url
+                    || self.edit.version.trim() != entry.current_version;
                 ui.horizontal_wrapped(|ui| {
                     if widgets::button(ui, p, icons::checkmark(), "Save", true, dirty).clicked() {
                         action = Some(TrackedAction::Save);
@@ -476,7 +435,8 @@ impl App {
             return;
         };
         let dirty = self.edit.name.trim() != entry.name
-            || self.edit.url.trim() != entry.thread_url;
+            || self.edit.url.trim() != entry.thread_url
+            || self.edit.version.trim() != entry.current_version;
         let flush = |app: &mut App| -> bool { !dirty || app.save_tracked_edit(id) };
         match action {
             TrackedAction::Close => self.selected_tracked = None,
@@ -489,7 +449,10 @@ impl App {
                 } else {
                     self.edit.name.trim().to_string()
                 };
-                self.find_thread_link(id, &name, "");
+                // The typed current version is the finder's ranking
+                // signal, like an installed game's typed version.
+                let version = self.edit.version.clone();
+                self.find_thread_link(id, &name, &version);
             }
             TrackedAction::ConfirmLink => {
                 if flush(self) {
@@ -510,6 +473,131 @@ impl App {
             }
             TrackedAction::Remove => self.remove_tracked(id),
         }
+    }
+}
+
+/// A tracked tab row's name and version/status line, fitted to `width`.
+/// With a current version recorded, the line shows both versions (and
+/// an update reads in the accent colour); without one it shows the
+/// latest known version, or the entry status.
+fn tracked_row_texts(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    entry: &crate::model::TrackedGame,
+    width: f32,
+) {
+    fitted_label(
+        ui,
+        &entry.name,
+        FontId::proportional(14.0),
+        p.text,
+        width,
+        true,
+    );
+    let (line, color) = if entry.error.is_some() {
+        (entry.status_text(), p.error)
+    } else if let Some(latest) = &entry.latest_version {
+        if entry.current_version.is_empty() {
+            (format!("Latest {}", display_version(latest)), p.accent_text)
+        } else {
+            let versions = format!(
+                "Current {} · Latest {}",
+                display_version(&entry.current_version),
+                display_version(latest)
+            );
+            let color = if entry.has_update() {
+                p.accent_text
+            } else {
+                p.text_secondary
+            };
+            (versions, color)
+        }
+    } else {
+        (entry.status_text(), p.text_secondary)
+    };
+    fitted_label(ui, &line, FONT_SMALL, color, width, false);
+}
+
+/// A tracked tab row's action buttons. Wide rows right-align them
+/// (Game page furthest right); narrow rows lay them out left-to-right
+/// under the text, wrapping as needed.
+#[allow(clippy::too_many_arguments)]
+fn tracked_row_buttons(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    entry: &crate::model::TrackedGame,
+    right_align: bool,
+    select: &mut Option<u64>,
+    check: &mut Option<u64>,
+    find_link: &mut Option<(u64, String)>,
+    open_page: &mut Option<u64>,
+) {
+    #[derive(Clone, Copy)]
+    enum Btn {
+        Primary,
+        Details,
+        Page,
+    }
+    let mut render = |ui: &mut egui::Ui, button: Btn| match button {
+        Btn::Page => {
+            if widgets::button(
+                ui,
+                p,
+                icons::open(),
+                "Game page",
+                false,
+                !entry.thread_url.is_empty(),
+            )
+            .clicked()
+            {
+                *open_page = Some(entry.id);
+            }
+        }
+        Btn::Details => {
+            if widgets::button_text(ui, p, "Details", false, true).clicked() {
+                *select = Some(entry.id);
+            }
+        }
+        Btn::Primary => {
+            if entry.busy {
+                let _ = widgets::button_spinner(ui, p, "Checking...");
+            } else if entry.thread_url.is_empty() {
+                let label = if entry.finding_link {
+                    "Finding..."
+                } else {
+                    "Find link"
+                };
+                if widgets::button(ui, p, icons::search(), label, false, !entry.finding_link)
+                    .clicked()
+                {
+                    *find_link = Some((entry.id, entry.name.clone()));
+                }
+            } else if widgets::button(
+                ui,
+                p,
+                icons::arrow_clockwise(),
+                "Check",
+                false,
+                !entry.finding_link,
+            )
+            .clicked()
+            {
+                *check = Some(entry.id);
+            }
+        }
+    };
+    if right_align {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            render(ui, Btn::Page);
+            render(ui, Btn::Details);
+            render(ui, Btn::Primary);
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            render(ui, Btn::Primary);
+            render(ui, Btn::Details);
+            render(ui, Btn::Page);
+        });
     }
 }
 

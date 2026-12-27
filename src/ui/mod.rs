@@ -579,6 +579,7 @@ mod tests {
         let ctx = theme::test_context(Mode::Dark);
         let mut entry = test_tracked_game(9);
         entry.name = "Wanted Game".into();
+        entry.current_version = "v1.2".into();
         entry.latest_version = Some("v1.3".into());
         let mut app = App::test_app(crate::model::Library {
             games: vec![test_game(1, true, false)],
@@ -606,7 +607,12 @@ mod tests {
         assert!(text.contains("Check all tracked"), "tab bulk-check command: {text:?}");
         assert!(text.contains("Track a game"), "tab add command: {text:?}");
         assert!(text.contains("Wanted Game"), "entry listed in the tab: {text:?}");
-        assert!(text.contains("Latest v1.3"), "checked version in the list row: {text:?}");
+        assert!(
+            text.contains("Current v1.2 · Latest v1.3"),
+            "both versions in the list row: {text:?}"
+        );
+        assert!(text.contains("UPDATE AVAILABLE"), "update status from current version: {text:?}");
+        assert!(text.contains("Current version"), "current version field in details: {text:?}");
         assert!(text.contains("Not installed yet"), "details pane note: {text:?}");
         assert!(text.contains("Mark as installed"), "promote action in details: {text:?}");
         assert!(text.contains("Stop tracking"), "remove action in details: {text:?}");
@@ -614,6 +620,41 @@ mod tests {
             !text.contains("Confirm version"),
             "tracked UI must not ask to confirm an installed version: {text:?}"
         );
+    }
+
+    /// The tracked tab (list row plus the selected entry's details
+    /// pane) also lays out at the minimum window size, where the
+    /// central pane is only a few hundred points wide and the row
+    /// buttons must stack under the text instead of overflowing.
+    #[test]
+    fn tracked_tab_renders_at_minimum_window_size() {
+        let ctx = theme::test_context(Mode::Dark);
+        let mut entry = test_tracked_game(9);
+        entry.name = "Wanted Game".into();
+        entry.current_version = "v1.2".into();
+        entry.latest_version = Some("v1.3".into());
+        let mut app = App::test_app(crate::model::Library {
+            games: vec![test_game(1, true, false)],
+            watchlist: vec![entry],
+            ..Default::default()
+        });
+        app.select_tracked(9);
+
+        theme::run_headless(&ctx, Mode::Dark, egui::vec2(960.0, 560.0), |ui, p| {
+            shell(&mut app, ui, *p);
+        });
+        let output = theme::run_headless(&ctx, Mode::Dark, egui::vec2(960.0, 560.0), |ui, p| {
+            shell(&mut app, ui, *p);
+        });
+        drop(app);
+
+        let mut text = String::new();
+        shape_texts(&output.shapes, &mut text);
+        assert!(text.contains("Wanted Game"), "row name at minimum size: {text:?}");
+        assert!(text.contains("Details"), "row actions at minimum size: {text:?}");
+        assert!(text.contains("Game page"), "row actions at minimum size: {text:?}");
+        assert!(text.contains("Current version"), "details field at minimum size: {text:?}");
+        assert!(text.contains("Mark as installed"), "promote action at minimum size: {text:?}");
     }
 
     /// While onboarding is showing, a running browser verification
