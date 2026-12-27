@@ -204,12 +204,14 @@ impl Game {
 }
 
 /// A game the user wants to follow but has not installed (yet): a
-/// watch-list entry with no folder and therefore no installed version to
-/// compare against. Thread checks fill in `latest_version` exactly as
-/// they do for installed games; there is no "update available" verdict
-/// because nothing is installed to be behind. When the user installs the
-/// game they promote the entry (`Library::promote_watchlist`), which
-/// keeps the id and moves the thread data onto a normal `Game`.
+/// watch-list entry with no folder. Thread checks fill in
+/// `latest_version` exactly as they do for installed games. The user
+/// may also record the version they currently have (`current_version`,
+/// e.g. a downloaded-but-not-installed copy); with one set, a newer
+/// `latest_version` is an update, reported like installed games.
+/// When the user installs the game they promote the entry
+/// (`Library::promote_watchlist_entry`), which keeps the id and moves
+/// the thread data onto a normal `Game`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrackedGame {
     pub id: u64,
@@ -221,6 +223,12 @@ pub struct TrackedGame {
     /// Title of the thread as last seen on F95Zone.
     #[serde(default)]
     pub thread_title: String,
+    /// Version the user says they currently have (for example a copy
+    /// downloaded but not installed yet). Empty until entered: without
+    /// one there is nothing to compare `latest_version` against, so no
+    /// update is reported. Editable in the tracked details pane.
+    #[serde(default)]
+    pub current_version: String,
     /// Version found on the thread the last time it was checked.
     #[serde(default)]
     pub latest_version: Option<String>,
@@ -255,8 +263,17 @@ pub struct TrackedGame {
 }
 
 impl TrackedGame {
-    /// Short status used in the tracked detail page. Mirrors the order of
-    /// `Game::status_text` minus the installed-version states.
+    /// True when the thread's latest version is newer than the version
+    /// the user recorded having. False while either side is unknown.
+    pub fn has_update(&self) -> bool {
+        match &self.latest_version {
+            Some(latest) => is_newer(latest, &self.current_version),
+            None => false,
+        }
+    }
+
+    /// Short status used in the tracked list and details pane. Mirrors
+    /// the order of `Game::status_text`, minus the folder-version states.
     pub fn status_text(&self) -> String {
         if self.busy {
             "Checking...".into()
@@ -266,12 +283,16 @@ impl TrackedGame {
             "Thread found — confirm link".into()
         } else if let Some(err) = &self.error {
             format!("Error: {err}")
+        } else if self.has_update() {
+            "UPDATE AVAILABLE".into()
         } else if self.thread_url.is_empty() {
             "Needs thread URL".into()
         } else if self.latest_version.is_none() {
             "Not checked".into()
-        } else {
+        } else if self.current_version.is_empty() {
             "Tracked".into()
+        } else {
+            "Up to date".into()
         }
     }
 }
@@ -300,8 +321,8 @@ pub(crate) trait Checkable {
     fn clear_pending_thread(&mut self);
     fn set_check_error(&mut self, error: Option<String>);
     /// Version signal a find-link search falls back to when the calling
-    /// form typed none: the installed version for a `Game`, empty for a
-    /// `TrackedGame` (nothing is installed).
+    /// form typed none: the installed version for a `Game`, the current
+    /// version for a `TrackedGame` (empty when the user entered none).
     fn search_version_fallback(&self) -> String;
     /// Whether starting a thread check is refused outright (an
     /// onboarding-skipped `Game`); tracked entries are never paused.
@@ -433,7 +454,7 @@ impl Checkable for TrackedGame {
         self.error = error;
     }
     fn search_version_fallback(&self) -> String {
-        String::new()
+        self.current_version.clone()
     }
     fn check_paused(&self) -> bool {
         false
@@ -838,6 +859,7 @@ impl Library {
             name,
             thread_url,
             thread_title: String::new(),
+            current_version: String::new(),
             latest_version: None,
             last_checked: None,
             busy: false,
@@ -861,9 +883,12 @@ impl Library {
 
     /// Promotes a watch-list entry to an installed game at `folder` (the
     /// actual game folder the user picked): the entry keeps its id and
-    /// thread data, the installed version is guessed from the folder
-    /// name (unconfirmed, so onboarding/the details pane asks about it
-    /// like any other new game), and the watch-list entry is removed.
+    /// thread data, and the watch-list entry is removed. The installed
+    /// version is the entry's recorded current version when the user
+    /// entered one (trusted, i.e. confirmed, like a manually typed
+    /// version); otherwise it is guessed from the folder name and left
+    /// unconfirmed, so onboarding/the details pane asks about it like
+    /// any other new game.
     /// Returns the promoted entry's id — unchanged — or `None` when
     /// there is no such entry or an installed game already sits at
     /// `folder` (the caller reports that; nothing is mutated then).
@@ -878,6 +903,11 @@ impl Library {
         self.ignored.retain(|p| !paths_equal(p, folder));
         self.skipped_reported.retain(|p| !paths_equal(p, folder));
         let (_, version) = parse_folder_name(&folder_name(folder));
+        let (installed_version, version_confirmed) = if entry.current_version.trim().is_empty() {
+            (version.unwrap_or_default(), false)
+        } else {
+            (entry.current_version.clone(), true)
+        };
         self.games.push(Game {
             id: entry.id,
             name: entry.name,
@@ -885,10 +915,10 @@ impl Library {
             created: created_secs(folder),
             thread_url: entry.thread_url,
             thread_title: entry.thread_title,
-            installed_version: version.unwrap_or_default(),
+            installed_version,
             latest_version: entry.latest_version,
             last_checked: entry.last_checked,
-            version_confirmed: false,
+            version_confirmed,
             onboarding_skipped: false,
             folder_fingerprint: folder_fingerprint(folder),
             update_suspected: false,
@@ -2119,6 +2149,7 @@ pub(crate) fn test_tracked_game(id: u64) -> TrackedGame {
         name: format!("game{id}"),
         thread_url: "https://f95zone.to/threads/game.1/".into(),
         thread_title: String::new(),
+        current_version: String::new(),
         latest_version: None,
         last_checked: None,
         busy: false,
@@ -2937,5 +2968,38 @@ mod tests {
         assert_eq!(library.promote_watchlist_entry(other, &folder), None);
         assert_eq!(library.watchlist.len(), 1);
         assert_eq!(library.games.len(), 1);
+    }
+
+    #[test]
+    fn tracked_current_version_enables_update_detection() {
+        let mut entry = crate::model::test_tracked_game(1);
+        // No baseline recorded: a latest version alone is not an update.
+        entry.latest_version = Some("v9.9".into());
+        assert!(!entry.has_update());
+        assert_eq!(entry.status_text(), "Tracked");
+
+        entry.current_version = "v1.0".into();
+        assert!(entry.has_update());
+        assert_eq!(entry.status_text(), "UPDATE AVAILABLE");
+
+        entry.latest_version = Some("v1.0".into());
+        assert!(!entry.has_update());
+        assert_eq!(entry.status_text(), "Up to date");
+    }
+
+    #[test]
+    fn promoting_with_a_current_version_trusts_it_over_the_folder_guess() {
+        let temp = TempWatched::new("promote-current");
+        let folder = temp.root.join("Some_Game-v1.2");
+        fs::create_dir_all(&folder).unwrap();
+
+        let mut library = Library::default();
+        let id = library.add_watchlist_entry("Some Game".into(), String::new());
+        library.watchlist[0].current_version = "v1.1".into();
+
+        assert_eq!(library.promote_watchlist_entry(id, &folder), Some(id));
+        let game = &library.games[0];
+        assert_eq!(game.installed_version, "v1.1", "entered current version wins");
+        assert!(game.version_confirmed, "an entered version counts as confirmed");
     }
 }

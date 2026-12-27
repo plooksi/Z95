@@ -174,10 +174,24 @@ impl App {
                                     let (line, color) = if entry.error.is_some() {
                                         (entry.status_text(), p.error)
                                     } else if let Some(latest) = &entry.latest_version {
-                                        (
-                                            format!("Latest {}", display_version(latest)),
-                                            p.accent_text,
-                                        )
+                                        if entry.current_version.is_empty() {
+                                            (
+                                                format!("Latest {}", display_version(latest)),
+                                                p.accent_text,
+                                            )
+                                        } else {
+                                            let versions = format!(
+                                                "Current {} · Latest {}",
+                                                display_version(&entry.current_version),
+                                                display_version(latest)
+                                            );
+                                            let color = if entry.has_update() {
+                                                p.accent_text
+                                            } else {
+                                                p.text_secondary
+                                            };
+                                            (versions, color)
+                                        }
                                     } else {
                                         (entry.status_text(), p.text_secondary)
                                     };
@@ -335,6 +349,7 @@ impl App {
 
                 labeled_field(ui, p, "Display name", &mut self.edit.name);
                 labeled_field(ui, p, "F95Zone thread URL", &mut self.edit.url);
+                labeled_field(ui, p, "Current version", &mut self.edit.version);
 
                 let can_find = !entry.busy
                     && !entry.finding_link
@@ -372,7 +387,8 @@ impl App {
                 }
 
                 let dirty = self.edit.name.trim() != entry.name
-                    || self.edit.url.trim() != entry.thread_url;
+                    || self.edit.url.trim() != entry.thread_url
+                    || self.edit.version.trim() != entry.current_version;
                 ui.horizontal_wrapped(|ui| {
                     if widgets::button(ui, p, icons::checkmark(), "Save", true, dirty).clicked() {
                         action = Some(TrackedAction::Save);
@@ -476,7 +492,8 @@ impl App {
             return;
         };
         let dirty = self.edit.name.trim() != entry.name
-            || self.edit.url.trim() != entry.thread_url;
+            || self.edit.url.trim() != entry.thread_url
+            || self.edit.version.trim() != entry.current_version;
         let flush = |app: &mut App| -> bool { !dirty || app.save_tracked_edit(id) };
         match action {
             TrackedAction::Close => self.selected_tracked = None,
@@ -489,7 +506,10 @@ impl App {
                 } else {
                     self.edit.name.trim().to_string()
                 };
-                self.find_thread_link(id, &name, "");
+                // The typed current version is the finder's ranking
+                // signal, like an installed game's typed version.
+                let version = self.edit.version.clone();
+                self.find_thread_link(id, &name, &version);
             }
             TrackedAction::ConfirmLink => {
                 if flush(self) {

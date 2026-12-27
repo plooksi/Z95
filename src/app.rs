@@ -975,8 +975,7 @@ impl App {
     /// Selects a watch-list entry within the tracked tab: the entry
     /// shows in the tab's details pane (see `ui::watchlist`), the tab
     /// opens if it was not showing, and the shared edit buffers take
-    /// the entry's name/URL (the version buffer is unused for tracked
-    /// entries).
+    /// the entry's name/URL/current version.
     pub(crate) fn select_tracked(&mut self, id: u64) {
         self.selected_tracked = Some(id);
         self.show_tracked = true;
@@ -986,7 +985,7 @@ impl App {
         if let Some(entry) = self.library.watchlist.iter().find(|g| g.id == id) {
             self.edit.name = entry.name.clone();
             self.edit.url = entry.thread_url.clone();
-            self.edit.version.clear();
+            self.edit.version = entry.current_version.clone();
         }
     }
 
@@ -1063,10 +1062,12 @@ impl App {
         true
     }
 
-    /// Writes the tracked page's buffers (name, thread URL) to the
-    /// entry. The tracked twin of `save_edit`: no installed version
-    /// exists to touch. Returns false on a validation refusal (the
-    /// reason is left on the entry's error and toasted).
+    /// Writes the tracked page's buffers (name, thread URL, current
+    /// version) to the entry. The tracked twin of `save_edit`, minus
+    /// the installed-version confirmation semantics: setting a current
+    /// version is what enables update detection for the entry.
+    /// Returns false on a validation refusal (the reason is left on
+    /// the entry's error and toasted).
     pub(crate) fn save_tracked_edit(&mut self, id: u64) -> bool {
         let raw_url = self.edit.url.trim().to_string();
         let url = if raw_url.is_empty() {
@@ -1101,11 +1102,13 @@ impl App {
         }
         entry.name = name;
         entry.thread_url = url;
+        entry.current_version = self.edit.version.trim().to_string();
         if self.selected_tracked == Some(id)
             && let Some(entry) = self.library.watchlist.iter().find(|g| g.id == id)
         {
             self.edit.name = entry.name.clone();
             self.edit.url = entry.thread_url.clone();
+            self.edit.version = entry.current_version.clone();
         }
         self.library.watchlist.sort_by_key(|a| a.name.to_lowercase());
         self.notify(Severity::Success, "Changes saved");
@@ -1868,10 +1871,10 @@ impl App {
     /// separate "Check all" button doing exactly this once batch fetching was
     /// made confirmed-only; it was removed as redundant.)
     /// Sends checks for every watch-list entry that has a thread URL,
-    /// as one batch request. Unlike `check_confirmed` this is *not* a
-    /// tracked batch (no `batch_ids`): tracked entries have no installed
-    /// version to compare against, so there is no batch summary to fire
-    /// — each refreshed `latest_version` simply shows on its page.
+    /// as one batch request. Participates in the same batch summary as
+    /// `check_confirmed` (keyed by `batch_ids`): entries with a current
+    /// version set count towards the update toast when the thread's
+    /// latest version is newer, like installed games.
     /// Returns how many were sent.
     pub(crate) fn check_all_tracked(&mut self) -> usize {
         let ids: Vec<u64> = self
@@ -1896,6 +1899,19 @@ impl App {
         }) {
             Ok(()) => {
                 self.pending += count;
+                // Batch identity, same as `submit_confirmed_checks`: a
+                // second sweep while one is in flight merges rather
+                // than replacing (its games are busy, hence excluded).
+                if self.batch_ids.is_empty() {
+                    self.batch_deferred.clear();
+                    self.checked_since_summary.clear();
+                    self.batch_failed = 0;
+                }
+                let fresh: Vec<u64> = ids
+                    .into_iter()
+                    .filter(|id| !self.batch_ids.contains(id))
+                    .collect();
+                self.batch_ids.extend(fresh);
                 count
             }
             Err(_) => {
@@ -2183,12 +2199,28 @@ impl App {
         let mut checked = std::mem::take(&mut self.checked_since_summary);
         checked.sort_unstable();
         checked.dedup();
+        // Tracked entries with a current version count too: their
+        // `has_update` is latest newer than that version.
         let updates = self
             .library
             .games
             .iter()
             .filter(|g| g.has_update() && checked.contains(&g.id))
-            .count();
+            .count()
+            + self
+                .library
+                .watchlist
+                .iter()
+                .filter(|g| g.has_update() && checked.contains(&g.id))
+                .count();
+        // A checked tracked entry without a current version cannot be
+        // "up to date" (nothing to compare against), so the all-clear
+        // toast below would mislead when such an entry was in the batch.
+        let tracked_without_current = self
+            .library
+            .watchlist
+            .iter()
+            .any(|g| g.current_version.is_empty() && checked.contains(&g.id));
         let failed = self.batch_failed;
         self.batch_ids.clear();
         self.batch_failed = 0;
@@ -2208,6 +2240,11 @@ impl App {
                         counted(updates, "game", "games"),
                         if updates == 1 { "has" } else { "have" }
                     ),
+                );
+            } else if tracked_without_current {
+                self.notify_toast(
+                    Severity::Info,
+                    "Tracked games checked. Add a current version in a game's details to get update alerts.",
                 );
             } else {
                 self.notify_toast(Severity::Success, "All checked games are up to date");

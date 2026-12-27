@@ -579,6 +579,7 @@ mod tests {
         let ctx = theme::test_context(Mode::Dark);
         let mut entry = test_tracked_game(9);
         entry.name = "Wanted Game".into();
+        entry.current_version = "v1.2".into();
         entry.latest_version = Some("v1.3".into());
         let mut app = App::test_app(crate::model::Library {
             games: vec![test_game(1, true, false)],
@@ -606,7 +607,12 @@ mod tests {
         assert!(text.contains("Check all tracked"), "tab bulk-check command: {text:?}");
         assert!(text.contains("Track a game"), "tab add command: {text:?}");
         assert!(text.contains("Wanted Game"), "entry listed in the tab: {text:?}");
-        assert!(text.contains("Latest v1.3"), "checked version in the list row: {text:?}");
+        assert!(
+            text.contains("Current v1.2 · Latest v1.3"),
+            "both versions in the list row: {text:?}"
+        );
+        assert!(text.contains("UPDATE AVAILABLE"), "update status from current version: {text:?}");
+        assert!(text.contains("Current version"), "current version field in details: {text:?}");
         assert!(text.contains("Not installed yet"), "details pane note: {text:?}");
         assert!(text.contains("Mark as installed"), "promote action in details: {text:?}");
         assert!(text.contains("Stop tracking"), "remove action in details: {text:?}");
