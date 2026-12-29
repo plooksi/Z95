@@ -74,7 +74,10 @@ pub fn title_bar(ui: &mut egui::Ui, p: &Palette) {
     // is a different surface.)
 
     // Added right to left: Close sits furthest right, as in Windows.
+    // Native caption buttons abut each other (and the right/top edges)
+    // with no gap, so the app-wide item spacing must not apply here.
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
         if caption_button(ui, p, Caption::Close, "Close").clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
