@@ -356,6 +356,16 @@ pub(crate) struct App {
     /// browser sessions are opened (and the queue is dropped) until the
     /// user next initiates a check or search themselves.
     pub(crate) auto_verify_suppressed: bool,
+    /// Thread-index build state (see `start_thread_index_build`): whether
+    /// the worker's `EnsureThreadIndex` job is in flight, whether an index
+    /// is usable this run, and the failure to show instead of silently
+    /// falling back. `thread_index_dismissed` hides the build/error screen
+    /// after "Continue without index" (the job may still be running; its
+    /// outcome then only updates ready/error, never re-opens the screen).
+    pub(crate) thread_index_building: bool,
+    pub(crate) thread_index_ready: bool,
+    pub(crate) thread_index_error: Option<String>,
+    pub(crate) thread_index_dismissed: bool,
 }
 
 /// Games the onboarding prompt still needs to ask about: version not confirmed
@@ -549,6 +559,10 @@ impl App {
             verify: None,
             verify_queue: Default::default(),
             auto_verify_suppressed: false,
+            thread_index_building: false,
+            thread_index_ready: false,
+            thread_index_error: None,
+            thread_index_dismissed: false,
         }
     }
 
@@ -603,6 +617,10 @@ impl App {
             verify: None,
             verify_queue: Default::default(),
             auto_verify_suppressed: false,
+            thread_index_building: false,
+            thread_index_ready: false,
+            thread_index_error: None,
+            thread_index_dismissed: false,
         };
         // Picks up folders renamed or added while the app was closed.
         app.sync_folders();
@@ -626,6 +644,9 @@ impl App {
             // or skipped.
             app.onboarding.open = true;
             app.onboarding.snapshot_queue(&app.library.games.clone());
+            // Build the thread index up front, behind its own screen, so
+            // the first "Find thread link" is not the moment it stalls.
+            app.start_thread_index_build();
         }
         if demo_verify && !demo_onboarding {
             app.start_demo_verify();
@@ -1711,6 +1732,57 @@ impl App {
         }
     }
 
+    /// Starts the thread-index build (see `CheckKind::EnsureThreadIndex`)
+    /// unless an index is already usable, in flight, or known-bad for this
+    /// run. Called when onboarding opens and before the first find-link
+    /// search, so the download is a visible step with its own screen
+    /// (see `ui::thread_index_page`) rather than a silent stall inside a
+    /// find. The worker queue is FIFO, so a find submitted right after
+    /// this job still runs only once the index outcome is known.
+    pub(crate) fn start_thread_index_build(&mut self) {
+        if self.thread_index_ready
+            || self.thread_index_building
+            || f95::thread_index_disabled()
+        {
+            return;
+        }
+        self.thread_index_building = true;
+        self.thread_index_error = None;
+        self.thread_index_dismissed = false;
+        if !self.submit_check(CheckKind::EnsureThreadIndex) {
+            self.thread_index_building = false;
+            self.thread_index_error = Some(
+                "the background worker is no longer running — restart Z95 to build the thread index"
+                    .into(),
+            );
+        }
+    }
+
+    /// Retries a failed thread-index build (clears the known-bad flag the
+    /// failure set, so the download is attempted again).
+    pub(crate) fn retry_thread_index(&mut self) {
+        f95::set_thread_index_disabled(false);
+        self.thread_index_ready = false;
+        self.start_thread_index_build();
+    }
+
+    /// Continues without the thread index: hides the build/error screen
+    /// and keeps finding on web search only. A build still in flight
+    /// finishes in the background (its result then only marks the index
+    /// ready); a failed one stays dismissed until an explicit retry.
+    pub(crate) fn continue_without_thread_index(&mut self) {
+        f95::set_thread_index_disabled(true);
+        self.thread_index_dismissed = true;
+        self.thread_index_error = None;
+    }
+
+    /// Whether the thread-index build/error screen should currently take
+    /// over the page (see `ui::thread_index_page`).
+    pub(crate) fn thread_index_screen_visible(&self) -> bool {
+        !self.thread_index_dismissed
+            && (self.thread_index_building || self.thread_index_error.is_some())
+    }
+
     /// Searches for this game's F95Zone thread by name and, on a confident
     /// match, fills in its thread URL (see `poll_results`). `version` is
     /// the installed version as currently typed in the calling form (or
@@ -1750,6 +1822,14 @@ impl App {
             entry.set_check_error(None);
         }
         self.auto_verify_suppressed = false;
+        // The first find of a run queues the index build ahead of itself
+        // (worker FIFO): the build screen shows while it runs, and this
+        // search's sitemap stage then finds the index ready — or, if the
+        // build failed and the user continued without it, skips straight
+        // to web search instead of re-downloading silently.
+        if !self.thread_index_ready {
+            self.start_thread_index_build();
+        }
         let sent = self.submit_check(CheckKind::FindThread {
             id,
             name: name.to_string(),
@@ -2330,6 +2410,23 @@ impl App {
             self.pending = self.pending.saturating_sub(1);
             let id = resp.id;
 
+            // The thread-index job has no game: record its outcome for the
+            // build/error screen and move on (finds queued behind it read
+            // the outcome from `f95`'s own state when they run).
+            if id == crate::worker::INDEX_JOB_ID {
+                self.thread_index_building = false;
+                match resp.result {
+                    Ok(_) => {
+                        self.thread_index_ready = true;
+                        self.thread_index_error = None;
+                    }
+                    Err(e) => {
+                        self.thread_index_error = Some(e);
+                    }
+                }
+                continue;
+            }
+
             // Read before borrowing the entry mutably (the helper
             // borrows all of `self`, unlike the old direct field access).
             let in_batch = self.batch_ids.contains(&id);
@@ -2373,6 +2470,9 @@ impl App {
                         }
                     }
                 }
+                // The index outcome proper is handled by id above; this
+                // variant cannot arrive attached to a game response.
+                Ok(CheckOutcome::ThreadIndexBuilt) => {}
                 Ok(CheckOutcome::FoundThread(candidate)) => {
                     // A suggestion, not a save: matching is generous, so the
                     // user confirms in Details (or onboarding) that this really
@@ -2804,6 +2904,10 @@ mod tests {
             verify: None,
             verify_queue: Default::default(),
             auto_verify_suppressed: false,
+            thread_index_building: false,
+            thread_index_ready: false,
+            thread_index_error: None,
+            thread_index_dismissed: false,
         };
 
         app.apply_verified_thread(
@@ -2891,6 +2995,10 @@ mod tests {
             verify: None,
             verify_queue: Default::default(),
             auto_verify_suppressed: false,
+            thread_index_building: false,
+            thread_index_ready: false,
+            thread_index_error: None,
+            thread_index_dismissed: false,
         };
 
         app.start_verify_url(1, "https://evil.example/threads/game.1/");
@@ -3005,6 +3113,10 @@ mod tests {
             verify: None,
             verify_queue: Default::default(),
             auto_verify_suppressed: false,
+            thread_index_building: false,
+            thread_index_ready: false,
+            thread_index_error: None,
+            thread_index_dismissed: false,
         };
 
         let results_html = r#"<a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Ff95zone.to%2Fthreads%2Fa-night-with-yoruichi.247448%2F&amp;rut=x">A Night With: Yoruichi [v1.0] [Naughty Narratives] - F95zone</a>"#;
@@ -3084,6 +3196,10 @@ mod tests {
             verify: None,
             verify_queue: Default::default(),
             auto_verify_suppressed: false,
+            thread_index_building: false,
+            thread_index_ready: false,
+            thread_index_error: None,
+            thread_index_dismissed: false,
         };
 
         app.enqueue_verify(QueuedVerify::Thread { id: 1, url: String::new() });

@@ -208,6 +208,7 @@ impl App {
                     self.settings_open = false;
                     self.onboarding.start(true);
                     self.onboarding.snapshot_queue(&self.library.games);
+                    self.start_thread_index_build();
                 }
             });
         });

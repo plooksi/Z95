@@ -80,13 +80,29 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
         app.verify.is_some(),
     ) {
         OnboardingMode::Page => {
+            // The thread-index build (or its failure) interrupts onboarding
+            // up front, before the first game is asked about.
+            let mut index_action = None;
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::NONE
                         .fill(p.layer)
                         .inner_margin(egui::Margin::same(24)),
                 )
-                .show(ui, |ui| app.onboarding_page(ui, &p));
+                .show(ui, |ui| {
+                    if app.thread_index_screen_visible() {
+                        index_action = thread_index_page(app, ui, &p);
+                    } else {
+                        app.onboarding_page(ui, &p);
+                    }
+                });
+            match index_action {
+                Some(ThreadIndexAction::Retry) => app.retry_thread_index(),
+                Some(ThreadIndexAction::ContinueWithout) => {
+                    app.continue_without_thread_index()
+                }
+                None => {}
+            }
             show_toast(app, ui, &p);
             frame::window_border(ui, &p, app.window.maximized);
             frame::resize_handles(ui, app.window.maximized);
@@ -187,6 +203,7 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
     // `output_hook`. Controls stay outside that rect, so the webview
     // (which sits above egui's surface) never covers anything clickable.
     let mut cancel_verify = false;
+    let mut index_action = None;
     egui::CentralPanel::default()
         .frame(
             egui::Frame::NONE
@@ -200,12 +217,22 @@ pub(crate) fn shell(app: &mut App, ui: &mut egui::Ui, p: Palette) {
             // unreachable behind another page.
             if app.verify.is_some() {
                 cancel_verify = verify_page(app, ui, &p);
+            } else if app.thread_index_screen_visible() {
+                // A first find-link search queues the index build ahead of
+                // itself: the build (or its failure) shows here, in place
+                // of the page, instead of stalling the search silently.
+                index_action = thread_index_page(app, ui, &p);
             } else {
                 app.content(ui, &p);
             }
         });
     if cancel_verify {
         app.cancel_verify();
+    }
+    match index_action {
+        Some(ThreadIndexAction::Retry) => app.retry_thread_index(),
+        Some(ThreadIndexAction::ContinueWithout) => app.continue_without_thread_index(),
+        None => {}
     }
 
     show_toast(app, ui, &p);
@@ -257,6 +284,62 @@ pub(crate) fn suggested_thread_prompt(
         }
         if widgets::button_text(ui, p, "Reject", false, true).clicked() {
             action = Some(SuggestedLinkAction::Reject);
+        }
+    });
+    action
+}
+
+/// What the user chose on the thread-index screen.
+#[derive(Clone, Copy, PartialEq)]
+enum ThreadIndexAction {
+    /// Download failed: try building the index again.
+    Retry,
+    /// Proceed without the index (web search only for finding threads).
+    ContinueWithout,
+}
+
+/// The thread-index build/error screen: shown while the first index
+/// download runs and when it has failed, in place of the page the user was
+/// on, so neither state reads as a hang. Returns the user's choice, if any.
+fn thread_index_page(app: &mut App, ui: &mut egui::Ui, p: &Palette) -> Option<ThreadIndexAction> {
+    let mut action = None;
+    ui.vertical_centered(|ui| {
+        ui.add_space(48.0);
+        if let Some(error) = &app.thread_index_error {
+            ui.label(egui::RichText::new("Couldn't download the thread index").size(24.0).strong());
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(error.as_str())
+                    .small()
+                    .color(p.text_secondary),
+            );
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if widgets::button_text(ui, p, "Try again", true, true).clicked() {
+                    action = Some(ThreadIndexAction::Retry);
+                }
+                if widgets::button_text(ui, p, "Continue without index", false, true).clicked() {
+                    action = Some(ThreadIndexAction::ContinueWithout);
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(egui::RichText::new("Building the thread index").size(24.0).strong());
+            });
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Downloading the list of F95Zone threads (about 28 MB, first time only). \
+                     Finding a thread by name uses this list, so it waits until the download finishes.",
+                )
+                .small()
+                .color(p.text_secondary),
+            );
+            ui.add_space(16.0);
+            if widgets::button_text(ui, p, "Continue without index", false, true).clicked() {
+                action = Some(ThreadIndexAction::ContinueWithout);
+            }
         }
     });
     action
@@ -493,6 +576,10 @@ mod tests {
             verify: None,
             verify_queue: Default::default(),
             auto_verify_suppressed: false,
+            thread_index_building: false,
+            thread_index_ready: false,
+            thread_index_error: None,
+            thread_index_dismissed: false,
         };
         if onboarding_demo {
             app.onboarding.demo = crate::app::demo_onboarding_games();
