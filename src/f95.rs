@@ -3,15 +3,21 @@
 //! size-limited and checked, and the text taken from them is sanitised before display.
 //!
 //! Thread-link *discovery* is the one exception: F95Zone's own search returns its
-//! login page to unauthenticated clients, so finding a thread by game name goes
-//! through a web search restricted to `site:f95zone.to/threads`. Nothing from the
-//! search page is trusted — every candidate address is revalidated as a canonical
-//! F95Zone thread URL and matched against the game name before it can be stored.
+//! login page to unauthenticated clients, so finding a thread by game name tries,
+//! in order, a thread index built from F95Zone's public sitemap files (downloaded
+//! once and cached locally — no search engine, no bot check), a Brave web search
+//! restricted to `site:f95zone.to/threads`, and a DuckDuckGo HTML search; when
+//! DuckDuckGo blocks that request the app resumes it in the embedded browser (see
+//! `crate::webview`). Nothing any of those sources returns is trusted — every
+//! candidate address is revalidated as a canonical F95Zone thread URL and matched
+//! against the game name before it can be stored.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::io::Read;
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use reqwest::blocking::{Client, ClientBuilder};
@@ -43,11 +49,56 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 pub const SAM_MAX_IDS: usize = 100;
 
 /// DuckDuckGo HTML search endpoint used to discover thread links (F95Zone's
-/// own search needs a login; see the module docs).
+/// own search needs a login; see the module docs). This is the *last* HTTP
+/// discovery source (see `fetch_thread_link`): its bot protection challenges
+/// most automated requests, so the sitemap index and Brave search go first.
 const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
 
 /// Site restriction prepended to every discovery search query.
 const SEARCH_SITE_QUERY: &str = "site:f95zone.to/threads";
+
+/// User-Agent for discovery requests (sitemap, Brave, DuckDuckGo — see
+/// `build_search_client`). Search engines answer a self-identifying bot
+/// User-Agent with their bot check on the very first request, so discovery
+/// requests present as an ordinary desktop browser.
+const SEARCH_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+
+/// F95Zone's public sitemap index: lists the per-part sitemap files whose
+/// `<loc>` entries include every public thread URL (see `ensure_thread_index`).
+const SITEMAP_INDEX_URL: &str = "https://f95zone.to/sitemap.xml";
+
+/// Size cap for one sitemap part file (measured ~7 MB today; the cap leaves
+/// generous room for the thread count to grow).
+const SITEMAP_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// How long after a sitemap generation (`<lastmod>`) a cached thread index
+/// is used without re-checking the sitemap index. Generations run on a cron
+/// (XenForo's default is Mon/Wed/Fri in the early morning; F95Zone's observed
+/// generation — Mon 2026-12-28 05:38:49 UTC, unchanged the next morning —
+/// fits that), so 20 hours after a generation the next one cannot be due
+/// yet under either a daily or the default schedule, and checking earlier
+/// would only re-fetch the same stamp.
+const INDEX_RECHECK_AFTER_SECS: u64 = 20 * 60 * 60;
+
+/// Once a recheck is due, at most one sitemap-index stamp check per hour
+/// (the check is one tiny request; a generation that is late is still
+/// picked up within the hour, and the full download only happens when the
+/// stamp actually changes).
+const INDEX_CHECK_THROTTLE_SECS: u64 = 60 * 60;
+
+/// Brave Search endpoint: the second discovery source. Its results are
+/// server-rendered, but result links are opaque `/go/v1/…` redirect tokens
+/// that must be resolved to the real thread URL (see `brave_candidates`).
+const BRAVE_SEARCH_URL: &str = "https://search.brave.com/search";
+
+/// Most Brave result links one discovery resolves (search rank order, titles
+/// deduplicated first): enough for ranking/verification to work with, few
+/// enough that resolving stays a handful of paced requests.
+const BRAVE_MAX_RESOLVE_ATTEMPTS: usize = 12;
+
+/// Most resolved Brave candidates handed to verification.
+const BRAVE_MAX_CANDIDATES: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct ThreadInfo {
@@ -193,10 +244,14 @@ fn redirect_policy() -> Policy {
 }
 
 /// Configuration shared by both clients (thread fetching and link search);
-/// they differ only in redirect policy, passed in by the caller.
+/// they differ in redirect policy and User-Agent, passed in by the caller.
 fn client_builder(redirect: Policy) -> ClientBuilder {
+    client_builder_ua(redirect, USER_AGENT)
+}
+
+fn client_builder_ua(redirect: Policy, user_agent: &str) -> ClientBuilder {
     Client::builder()
-        .user_agent(USER_AGENT)
+        .user_agent(user_agent)
         .timeout(REQUEST_TIMEOUT)
         .redirect(redirect)
         .https_only(true)
@@ -602,32 +657,61 @@ fn read_html_response(response: reqwest::blocking::Response) -> Result<String, S
 /// if it were the whole page yields wrong/no data (and can split a
 /// multi-byte character).
 fn read_body_limited(response: reqwest::blocking::Response) -> Result<String, String> {
+    read_body_limited_cap(response, MAX_BODY_BYTES)
+}
+
+fn read_body_limited_cap(
+    response: reqwest::blocking::Response,
+    cap: u64,
+) -> Result<String, String> {
     let mut body = Vec::new();
-    let mut limited = response.take(MAX_BODY_BYTES + 1);
+    let mut limited = response.take(cap + 1);
     limited
         .read_to_end(&mut body)
         .map_err(|e| format!("could not read page: {e}"))?;
-    if body.len() as u64 > MAX_BODY_BYTES {
+    if body.len() as u64 > cap {
         return Err("response too large to read".into());
     }
 
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Client for the thread-link search. Separate from the thread client because
-/// its redirect policy must not be tied to the F95Zone host (the search page
-/// itself lives elsewhere); HTTPS-only and limited redirects still apply. The
-/// result *links* it parses are never followed — they are revalidated first.
+/// Client for thread-link *discovery* (the sitemap download, the Brave and
+/// DuckDuckGo searches). Separate from the thread client because its redirect
+/// policy must not be tied to the F95Zone host (those sources live elsewhere);
+/// HTTPS-only and limited redirects still apply. Nothing fetched with it is
+/// trusted: sitemap entries, search-result links and Brave's resolved redirect
+/// targets are all revalidated as canonical F95Zone thread URLs before use,
+/// and a resolved target address itself is never fetched with this client
+/// (verification uses the thread client).
+///
+/// It also presents a browser User-Agent (see `SEARCH_USER_AGENT`): the
+/// thread client keeps the identifying `z95/1.0` UA because F95Zone accepts
+/// it, but search engines bot-check that UA pattern immediately.
 pub fn build_search_client() -> Result<Client, String> {
-    client_builder(Policy::limited(MAX_REDIRECTS))
+    client_builder_ua(Policy::limited(MAX_REDIRECTS), SEARCH_USER_AGENT)
         .build()
         .map_err(|e| e.to_string())
 }
 
-/// Searches the web for a game's F95Zone thread and returns the best-matching
+/// Finds a game's F95Zone thread by name and returns the best-matching
 /// candidate as a *suggestion* for the user to confirm (matching is generous —
 /// see `ranked_thread_matches` — so a wrong suggestion is possible and must never
 /// be stored unchecked), or an error if nothing plausibly matches the name.
+///
+/// Discovery tries three sources in order, each feeding the same
+/// rank-and-verify step (`verify_thread_candidates`): the local sitemap thread
+/// index (`ensure_thread_index`/`sitemap_candidates` — no search engine and no
+/// bot check, so it is the primary source), a Brave web search restricted to
+/// `site:f95zone.to/threads` (`brave_candidates`), and finally the DuckDuckGo
+/// HTML search this function used to start with. A source that yields no
+/// verified candidate falls through to the next; only the last source's
+/// outcome is returned directly, except that a blocked DuckDuckGo search
+/// still produces the `SEARCH_BLOCKED_PREFIX` error the app resumes in the
+/// embedded browser, and—when DuckDuckGo found nothing at all—an earlier
+/// source's verification request error (e.g. F95Zone rate-limiting) is more
+/// useful to the user than a bare no-match, so it wins.
+///
 /// Translation-request, mod and upcoming-game threads are never suggested:
 /// they match the name just as well as the real thread but are not it.
 /// Title/slug markers exclude most of them (`is_translation_request`,
@@ -639,8 +723,8 @@ pub fn build_search_client() -> Result<Client, String> {
 /// additionally get the page-level mod/request/upcoming rejection (see
 /// `fetch_thread`) even when the search title hides the type; rejected or
 /// unfetchable candidates fall through to the next best match.
-/// (F95Zone's own search requires a login, so discovery goes through a search
-/// restricted to `site:f95zone.to/threads`; see the module docs.)
+/// (F95Zone's own search requires a login, hence the external sources; see
+/// the module docs.)
 pub fn fetch_thread_link(
     search_client: &Client,
     thread_client: &Client,
@@ -653,6 +737,52 @@ pub fn fetch_thread_link(
         return Err("The game has no name to search for".into());
     }
 
+    // The first source failure worth surfacing if every source comes up
+    // empty: a verification request error (F95Zone rejecting/rate-limiting
+    // us) is actionable, a bare no-match is not — see
+    // `verify_thread_candidates`. Semantic rejections are not remembered;
+    // the no-match message at the end covers them.
+    let mut fallback_error: Option<String> = None;
+
+    // 1. The local sitemap thread index: no third party, no bot check. The
+    //    first-ever find downloads it (~28 MB over a few paced requests);
+    //    later finds are a local scan. Unavailable (offline, download
+    //    failed, no cache) simply falls through to the searches.
+    if let Some(urls) = ensure_thread_index(search_client, pace) {
+        let candidates = sitemap_candidates(&urls, name);
+        if !candidates.is_empty() {
+            match verify_thread_candidates(thread_client, name, known_version, &candidates, pace)
+            {
+                Ok(candidate) => return Ok(candidate),
+                Err(error) => {
+                    if fallback_error.is_none() {
+                        fallback_error = Some(error);
+                    }
+                    // Verification just made paced requests; pace before
+                    // the next source's request too.
+                    pace();
+                }
+            }
+        }
+    }
+
+    // 2. Brave web search (server-rendered results, no API key). A blocked
+    //    or failed Brave request is not an error worth surfacing on its
+    //    own: DuckDuckGo below is still untried, and its outcome decides.
+    let brave = brave_candidates(search_client, name, pace);
+    if !brave.is_empty() {
+        match verify_thread_candidates(thread_client, name, known_version, &brave, pace) {
+            Ok(candidate) => return Ok(candidate),
+            Err(error) => {
+                if fallback_error.is_none() {
+                    fallback_error = Some(error);
+                }
+            }
+        }
+        pace();
+    }
+
+    // 3. DuckDuckGo HTML search, as before.
     let search = search_url(name)?;
 
     let response = search_client
@@ -683,7 +813,14 @@ pub fn fetch_thread_link(
     // thread client (host-confined redirects), never the search client
     // whose redirect policy allows any HTTPS host.
     pace();
-    verify_thread_candidates(thread_client, name, known_version, &candidates, pace)
+    match verify_thread_candidates(thread_client, name, known_version, &candidates, pace) {
+        Ok(candidate) => Ok(candidate),
+        // DuckDuckGo found nothing: if an earlier source at least found
+        // candidates but F95Zone rejected verifying them, that request
+        // error is the honest result ("try again later"), not a no-match.
+        Err(error) if candidates.is_empty() => Err(fallback_error.unwrap_or(error)),
+        Err(error) => Err(error),
+    }
 }
 
 /// Verifies search candidates for `game_name` best-first by fetching each
@@ -892,6 +1029,729 @@ fn canonical_thread_url(raw: &str) -> Option<String> {
     Some(format!("https://f95zone.to/threads/{}/", segments.next()?))
 }
 
+/// The thread index cache files: the extracted thread URLs (one per line)
+/// and a small metadata file (fetch time + sitemap stamp). Both live beside
+/// the library in the per-user app-data folder; the index is a cache, so a
+/// missing/corrupt file only costs a re-download.
+fn thread_index_paths() -> (PathBuf, PathBuf) {
+    let dir = crate::settings::app_dir();
+    (
+        dir.join("thread-index.txt"),
+        dir.join("thread-index.meta"),
+    )
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// When the thread index was downloaded, when the sitemap index was last
+/// checked against it, and which sitemap generation it came from (the
+/// parts' `<lastmod>` values joined — any part changing changes the stamp).
+struct IndexMeta {
+    fetched_unix: u64,
+    checked_unix: u64,
+    stamp: String,
+}
+
+fn parse_index_meta(text: &str) -> Option<IndexMeta> {
+    let mut lines = text.lines();
+    let fetched_unix: u64 = lines.next()?.trim().parse().ok()?;
+    let second = lines.next().unwrap_or_default().trim();
+    // Current format: fetched / checked / stamp. The previous two-line
+    // format (fetched / stamp) still parses, with checked = fetched.
+    if let Ok(checked_unix) = second.parse::<u64>()
+        && let Some(stamp) = lines.next()
+    {
+        return Some(IndexMeta {
+            fetched_unix,
+            checked_unix,
+            stamp: stamp.trim().to_string(),
+        });
+    }
+    Some(IndexMeta {
+        fetched_unix,
+        checked_unix: fetched_unix,
+        stamp: second.to_string(),
+    })
+}
+
+fn read_index_meta(path: &PathBuf) -> Option<IndexMeta> {
+    fs::read_to_string(path).ok().and_then(|text| parse_index_meta(&text))
+}
+
+/// Parses an ISO 8601 UTC timestamp (`2026-12-28T05:38:49+00:00`, with `Z`
+/// or a numeric offset) to Unix seconds. Only the shape the sitemap index
+/// emits is accepted; anything else is `None`. Pure integer arithmetic —
+/// no date library for one timestamp format.
+fn parse_iso8601_epoch(text: &str) -> Option<u64> {
+    let (date, time) = text.trim().split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    // Days from civil date (Howard Hinnant's algorithm), relative to
+    // 1970-01-01.
+    let adjusted_year = if month <= 2 { year - 1 } else { year };
+    let era = (if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    }) / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let month_prime = (month + 9) % 12;
+    let day_of_year = (153 * month_prime + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+
+    if time.len() < 8 || time.as_bytes()[2] != b':' || time.as_bytes()[5] != b':' {
+        return None;
+    }
+    let hour: i64 = time[..2].parse().ok()?;
+    let minute: i64 = time[3..5].parse().ok()?;
+    let second: i64 = time[6..8].parse().ok()?;
+    if hour >= 24 || minute >= 60 || second > 60 {
+        return None;
+    }
+    let mut offset_secs: i64 = 0;
+    let rest = &time[8..];
+    if !rest.is_empty() && rest != "Z" {
+        let sign: i64 = match rest.as_bytes()[0] {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        let digits: String = rest[1..].chars().filter(|c| *c != ':').collect();
+        if digits.len() != 4 || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let offset_hours: i64 = digits[..2].parse().ok()?;
+        let offset_minutes: i64 = digits[2..].parse().ok()?;
+        if offset_hours >= 24 || offset_minutes >= 60 {
+            return None;
+        }
+        offset_secs = sign * (offset_hours * 3_600 + offset_minutes * 60);
+    }
+    let epoch = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_secs;
+    (epoch >= 0).then_some(epoch as u64)
+}
+
+/// The generation time encoded in a stamp (its first parseable `<lastmod>`).
+fn stamp_generation_epoch(stamp: &str) -> Option<u64> {
+    stamp.split('|').filter_map(parse_iso8601_epoch).next()
+}
+
+/// Whether the cached index should be re-checked against the sitemap index:
+/// not before `INDEX_RECHECK_AFTER_SECS` after its generation (or download,
+/// when the stamp carries no parseable time), and at most once per
+/// `INDEX_CHECK_THROTTLE_SECS` after that. With no metadata at all a check
+/// is always due (there may be no cache either).
+fn index_check_due(now: u64, meta: Option<&IndexMeta>) -> bool {
+    let Some(meta) = meta else {
+        return true;
+    };
+    let reference = stamp_generation_epoch(&meta.stamp).unwrap_or(meta.fetched_unix);
+    if now < reference.saturating_add(INDEX_RECHECK_AFTER_SECS) {
+        return false;
+    }
+    !(meta.checked_unix <= now && now - meta.checked_unix < INDEX_CHECK_THROTTLE_SECS)
+}
+
+fn index_stamp(index: &[(String, String)]) -> String {
+    index
+        .iter()
+        .map(|(_, lastmod)| lastmod.as_str())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+/// The thread index in lookup form: every canonical thread URL, plus an
+/// inverted index from slug token to the positions of the URLs whose slug
+/// contains that exact hyphen/dot segment. Built once when the cache is
+/// loaded/downloaded (~167k URLs, ~72k distinct tokens, ~7 postings per URL
+/// today), a name lookup then touches only the posting lists of the name's
+/// tokens instead of rescanning every URL for every game.
+pub(crate) struct ThreadIndex {
+    urls: Vec<String>,
+    postings: HashMap<String, Vec<u32>>,
+}
+
+fn build_thread_index(urls: Vec<String>) -> ThreadIndex {
+    let mut postings: HashMap<String, Vec<u32>> = HashMap::new();
+    for (position, url) in urls.iter().enumerate() {
+        let Some(slug) = thread_slug(url) else {
+            continue;
+        };
+        let slug = slug_without_id(slug);
+        // One posting per distinct segment per URL, so a token repeated in
+        // a slug ("game-game-game") cannot inflate a name lookup's match
+        // count for that token.
+        let mut seen: Vec<&str> = Vec::new();
+        for segment in slug.split(['-', '.']) {
+            if segment.is_empty() || seen.contains(&segment) {
+                continue;
+            }
+            seen.push(segment);
+            postings
+                .entry(segment.to_string())
+                .or_default()
+                .push(position as u32);
+        }
+    }
+    ThreadIndex { urls, postings }
+}
+
+/// The built thread index, kept for the process lifetime so onboarding
+/// twenty games builds/reads it once, not twenty times. Only the
+/// background worker populates it (via `fetch_thread_link`), but the slot is
+/// mutex-guarded regardless.
+fn thread_index_slot() -> &'static Mutex<Option<Arc<ThreadIndex>>> {
+    static SLOT: OnceLock<Mutex<Option<Arc<ThreadIndex>>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn cached_thread_index() -> Option<Arc<ThreadIndex>> {
+    thread_index_slot()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+fn store_thread_index(index: Arc<ThreadIndex>) {
+    if let Ok(mut guard) = thread_index_slot().lock() {
+        *guard = Some(index);
+    }
+}
+
+/// Set for the rest of the run after the index download has failed (or the
+/// user chose to continue without it): `ensure_thread_index` then serves
+/// only an already-built index and never re-attempts the download inside a
+/// find-link search — the app shows the failure itself and offers a retry,
+/// which clears this flag first (see `crate::app`).
+static THREAD_INDEX_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn thread_index_disabled() -> bool {
+    THREAD_INDEX_DISABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_thread_index_disabled(disabled: bool) {
+    THREAD_INDEX_DISABLED.store(disabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Writes `contents` to `path` via a unique sibling temp file + rename, so a
+/// crash mid-write cannot leave a half-written cache behind (the previous
+/// cache, if any, survives until the rename).
+fn write_text_atomically(path: &PathBuf, contents: &str) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    fs::create_dir_all(dir)?;
+    let stamp = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let temp = dir.join(format!(
+        ".{}.tmp-{stamp}",
+        path.file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default()
+    ));
+    let result = fs::write(&temp, contents).and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn write_index_meta(path: &PathBuf, meta: &IndexMeta) {
+    let _ = write_text_atomically(
+        path,
+        &format!(
+            "{}\n{}\n{}\n",
+            meta.fetched_unix, meta.checked_unix, meta.stamp
+        ),
+    );
+}
+
+/// Loads the cached thread URLs (one canonical thread address per line, as
+/// written by `ensure_thread_index`). `None` when absent/unreadable/empty.
+fn load_thread_index_file(path: &PathBuf) -> Option<Vec<String>> {
+    let text = fs::read_to_string(path).ok()?;
+    let urls: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("https://f95zone.to/threads/"))
+        .map(str::to_string)
+        .collect();
+    (!urls.is_empty()).then_some(urls)
+}
+
+/// Fetches a discovery document (sitemap index/part) as text, size-capped.
+/// Discovery responses are not HTML pages, so — unlike `read_html_response`
+/// — only the status and the cap are checked; every entry taken from the
+/// body is revalidated by the caller.
+fn fetch_discovery_text(client: &Client, url: &str, cap: u64) -> Result<String, String> {
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|e| format!("search request failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    read_body_limited_cap(response, cap)
+}
+
+fn fetch_sitemap_index(client: &Client) -> Result<Vec<(String, String)>, String> {
+    let body = fetch_discovery_text(client, SITEMAP_INDEX_URL, MAX_BODY_BYTES)?;
+    Ok(parse_sitemap_index(&body))
+}
+
+fn fetch_sitemap_body(client: &Client, url: &str) -> Result<String, String> {
+    fetch_discovery_text(client, url, SITEMAP_MAX_BYTES)
+}
+
+/// The text between the first `open` and the next `close` after it.
+fn extract_between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let start = text.find(open)? + open.len();
+    let end = text[start..].find(close)? + start;
+    Some(text[start..end].trim())
+}
+
+/// Parses a sitemap index into (part address, lastmod) pairs. Only plain
+/// HTTPS F95Zone `.xml` part addresses survive — the download loop must
+/// never be aimed anywhere else by a hostile or garbled index.
+fn parse_sitemap_index(xml: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for chunk in xml.split("<sitemap>") {
+        let Some(loc) = extract_between(chunk, "<loc>", "</loc>") else {
+            continue;
+        };
+        let Ok(url) = Url::parse(loc) else {
+            continue;
+        };
+        if !is_f95_https(&url) || !url.path().ends_with(".xml") {
+            continue;
+        }
+        let lastmod = extract_between(chunk, "<lastmod>", "</lastmod>")
+            .unwrap_or_default()
+            .to_string();
+        out.push((loc.to_string(), lastmod));
+    }
+    out
+}
+
+/// Every canonical thread URL in one sitemap part file. Sitemap `<loc>`
+/// entries are plain text (no HTML parser needed); everything that is not
+/// an F95Zone thread address — forums, categories, lookalike hosts — is
+/// dropped by the prefix check plus `canonical_thread_url` revalidation.
+fn parse_sitemap_thread_urls(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<loc>") {
+        rest = &rest[start + "<loc>".len()..];
+        let Some(end) = rest.find("</loc>") else {
+            break;
+        };
+        let loc = rest[..end].trim();
+        rest = &rest[end + "</loc>".len()..];
+        if !loc.starts_with("https://f95zone.to/threads/") {
+            continue;
+        }
+        if let Some(url) = canonical_thread_url(loc) {
+            out.push(url);
+        }
+    }
+    out
+}
+
+/// The local thread index: every public F95Zone thread URL in lookup form,
+/// from the cached download while no recheck is due (see `index_check_due`),
+/// refreshed from the sitemap files when the index's `lastmod` stamp has
+/// moved on (a ~550-byte index request when nothing changed, ~28 MB of part
+/// files when it did). Returns `None` only when there is no cache and the
+/// download failed; `fetch_thread_link` then falls through to the web
+/// searches. A failed refresh never discards a stale cache.
+pub(crate) fn ensure_thread_index(client: &Client, pace: &dyn Fn()) -> Option<Arc<ThreadIndex>> {
+    if let Some(index) = cached_thread_index() {
+        return Some(index);
+    }
+    if thread_index_disabled() {
+        // A known-bad download (or the user's choice to continue without
+        // the index): serve nothing rather than re-attempting the download
+        // silently inside a find. The app's retry clears the flag first.
+        return None;
+    }
+    let (cache_path, meta_path) = thread_index_paths();
+    let meta = read_index_meta(&meta_path);
+    let cached = load_thread_index_file(&cache_path).map(|urls| Arc::new(build_thread_index(urls)));
+
+    if !index_check_due(now_unix_secs(), meta.as_ref())
+        && let Some(index) = &cached
+    {
+        store_thread_index(index.clone());
+        return cached;
+    }
+
+    let Ok(index) = fetch_sitemap_index(client) else {
+        if let Some(index) = &cached {
+            store_thread_index(index.clone());
+        }
+        return cached;
+    };
+    let stamp = index_stamp(&index);
+    if cached.is_some() && meta.as_ref().is_some_and(|m| m.stamp == stamp) {
+        // Same sitemap generation as the cache: record the check time
+        // (keeping the original download time) so the next recheck waits
+        // out its throttle instead of re-asking on every find.
+        write_index_meta(
+            &meta_path,
+            &IndexMeta {
+                fetched_unix: meta.as_ref().map_or_else(now_unix_secs, |m| m.fetched_unix),
+                checked_unix: now_unix_secs(),
+                stamp,
+            },
+        );
+        if let Some(index) = &cached {
+            store_thread_index(index.clone());
+        }
+        return cached;
+    }
+
+    let mut urls: Vec<String> = Vec::new();
+    let mut all_ok = true;
+    for (loc, _) in &index {
+        pace();
+        match fetch_sitemap_body(client, loc) {
+            Ok(body) => urls.extend(parse_sitemap_thread_urls(&body)),
+            Err(_) => all_ok = false,
+        }
+    }
+    if urls.is_empty() {
+        if let Some(cached) = &cached {
+            store_thread_index(cached.clone());
+        }
+        return cached;
+    }
+    urls.sort();
+    urls.dedup();
+    let index = Arc::new(build_thread_index(urls));
+    // Only a complete download replaces the cache file (and its stamp): a
+    // partial index is used for this run but must not masquerade as fresh.
+    if all_ok {
+        let _ = write_text_atomically(&cache_path, &format!("{}\n", index.urls.join("\n")));
+        let now = now_unix_secs();
+        write_index_meta(
+            &meta_path,
+            &IndexMeta {
+                fetched_unix: now,
+                checked_unix: now,
+                stamp,
+            },
+        );
+    }
+    store_thread_index(index.clone());
+    Some(index)
+}
+
+/// The `<slug>.<id>` segment of a canonical thread URL, and the slug without
+/// its trailing thread-id number (the id is noise for matching — an
+/// unmatched numeric token would otherwise look like a sequel marker).
+fn thread_slug(url: &str) -> Option<&str> {
+    url.split("/threads/").nth(1)?.strip_suffix('/')
+}
+
+fn slug_without_id(slug: &str) -> &str {
+    match slug.rsplit_once('.') {
+        Some((head, id))
+            if !head.is_empty() && id.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            head
+        }
+        _ => slug,
+    }
+}
+
+/// A display/matching title derived from a thread slug: the slug's words
+/// spaced out, with a slugified bracket version turned back into one —
+/// `spunkstock-music-festival-v1-0-regulus` becomes
+/// `spunkstock music festival [v1.0] regulus`. Without this the version's
+/// digit segments (`v1`, `0`) would pollute token matching (an unmatched
+/// numeric token reads as a sequel marker) and the known-version ranking
+/// signal against the bracket could never fire. A version run is a
+/// `v<digits>` segment followed by pure-digit segments, or two or more
+/// consecutive pure-digit segments; a lone number ("SpunkStock 2",
+/// "Unit 03") stays a word.
+fn slug_to_title(slug: &str) -> String {
+    let segments: Vec<&str> = slug.split('-').filter(|s| !s.is_empty()).collect();
+    let is_digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    let mut parts: Vec<String> = Vec::with_capacity(segments.len());
+    let mut i = 0;
+    while i < segments.len() {
+        let segment = segments[i];
+        let v_digits = segment
+            .strip_prefix('v')
+            .filter(|rest| is_digits(rest));
+        if let Some(first) = v_digits {
+            let mut numbers = vec![first];
+            let mut j = i + 1;
+            while j < segments.len() && is_digits(segments[j]) {
+                numbers.push(segments[j]);
+                j += 1;
+            }
+            if numbers.len() > 1 {
+                parts.push(format!("[v{}]", numbers.join(".")));
+                i = j;
+                continue;
+            }
+        }
+        if is_digits(segment) {
+            let mut j = i + 1;
+            while j < segments.len() && is_digits(segments[j]) {
+                j += 1;
+            }
+            if j - i > 1 {
+                parts.push(format!("[{}]", segments[i..j].join(".")));
+                i = j;
+                continue;
+            }
+        }
+        parts.push(segment.to_string());
+        i += 1;
+    }
+    parts.join(" ")
+}
+
+/// Thread candidates from the sitemap index for `game_name`: URLs whose slug
+/// shares enough name tokens (exact hyphen/dot segment matches — slugs are
+/// the thread title slugified, so this is title matching without a fetch).
+/// Generous, like `ranked_thread_matches`' gate: ranking and verification
+/// downstream make the real decision. Translation-request and upcoming
+/// threads are dropped here by their slug/title markers, mod threads by
+/// their slug's `mod-` marker; anything subtler is still caught by the
+/// verification fetch.
+fn sitemap_candidates(index: &ThreadIndex, game_name: &str) -> Vec<ThreadCandidate> {
+    let mut want: Vec<String> = Vec::new();
+    for token in name_tokens(game_name) {
+        if !want.contains(&token) {
+            want.push(token);
+        }
+    }
+    if want.is_empty() {
+        return Vec::new();
+    }
+    // At least one shared token, and at least a third of the name's tokens
+    // for longer names (a thread slug holds the title, which folder names
+    // often exceed with edition/platform suffixes already tokenised away).
+    let threshold = want.len().div_ceil(3).max(1);
+
+    // Count shared tokens per matching URL by walking only the posting
+    // lists of the name's tokens — URLs sharing no token are never touched,
+    // however large the index grows. (Posting lists hold each URL once per
+    // distinct segment, so a token contributes at most one count per URL.)
+    let mut counts: HashMap<u32, u32> = HashMap::new();
+    for token in &want {
+        if let Some(postings) = index.postings.get(token.as_str()) {
+            for &position in postings {
+                *counts.entry(position).or_insert(0) += 1;
+            }
+        }
+    }
+    // Ascending position order (the URLs are sorted), matching the order a
+    // scan of the index would have produced — ranking ties keep it.
+    let mut matched: Vec<u32> = counts
+        .into_iter()
+        .filter(|(_, count)| *count as usize >= threshold)
+        .map(|(position, _)| position)
+        .collect();
+    matched.sort_unstable();
+
+    let mut out = Vec::new();
+    for position in matched {
+        let url = &index.urls[position as usize];
+        let Some(slug) = thread_slug(url) else {
+            continue;
+        };
+        let slug = slug_without_id(slug);
+        if slug == "mod" || slug.starts_with("mod-") || slug.contains("-mod-") {
+            continue;
+        }
+        let title = limit(&sanitize(&slug_to_title(slug)), MAX_TITLE_CHARS);
+        if is_translation_request(&title, url) || is_upcoming_thread(&title, url) {
+            continue;
+        }
+        out.push(ThreadCandidate {
+            title,
+            url: url.clone(),
+        });
+        // Safety valve against a pathological name (one very common token)
+        // returning the whole index; ranking hundreds is plenty.
+        if out.len() >= 4096 {
+            break;
+        }
+    }
+    out
+}
+
+/// The Brave search address for `name` (see `BRAVE_SEARCH_URL`), with the
+/// same site restriction as the DuckDuckGo search.
+fn brave_search_url(name: &str) -> Result<Url, String> {
+    let mut search =
+        Url::parse(BRAVE_SEARCH_URL).map_err(|_| "could not build the search address".to_string())?;
+    search
+        .query_pairs_mut()
+        .append_pair("q", &format!("{SEARCH_SITE_QUERY} {name}"));
+    Ok(search)
+}
+
+/// Brave web-search discovery: fetch the (server-rendered) results page,
+/// then resolve each result's opaque `/go/v1/…` redirect interstitial —
+/// which embeds the real target URL — into a canonical thread candidate.
+/// Any failure (blocked, changed markup, unresolved redirect, a target
+/// that is not an F95Zone thread) just yields fewer/no candidates: this
+/// source is a middle fallback, never the error the user sees. Redirect
+/// targets are revalidated by `canonical_thread_url` and filtered exactly
+/// like DuckDuckGo candidates before verification.
+fn brave_candidates(client: &Client, game_name: &str, pace: &dyn Fn()) -> Vec<ThreadCandidate> {
+    let Ok(search) = brave_search_url(game_name) else {
+        return Vec::new();
+    };
+    let Ok(response) = client.get(search).send() else {
+        return Vec::new();
+    };
+    let Ok(html) = read_html_response(response) else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<ThreadCandidate> = Vec::new();
+    for (attempted, (title, href)) in parse_brave_results(&html).into_iter().enumerate() {
+        if attempted >= BRAVE_MAX_RESOLVE_ATTEMPTS || out.len() >= BRAVE_MAX_CANDIDATES {
+            break;
+        }
+        pace();
+        let Ok(target_page) = format!("https://search.brave.com{href}").parse::<Url>() else {
+            continue;
+        };
+        if !is_brave_https(&target_page) {
+            continue;
+        }
+        let Ok(response) = client.get(target_page).send() else {
+            continue;
+        };
+        let Ok(body) = read_html_response(response) else {
+            continue;
+        };
+        let Some(target) = brave_go_target(&body) else {
+            continue;
+        };
+        let Some(url) = canonical_thread_url(&target) else {
+            continue;
+        };
+        if is_translation_request(&title, &url)
+            || is_mod_thread_title(&title)
+            || is_upcoming_thread(&title, &url)
+        {
+            continue;
+        }
+        if out.iter().any(|c| c.url == url) {
+            continue;
+        }
+        out.push(ThreadCandidate { title, url });
+    }
+    out
+}
+
+/// Brave's own HTTPS host check for redirect-interstitial fetches (exact
+/// host, no credentials, no unusual port — like `is_duckduckgo_https_url`).
+fn is_brave_https(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("search.brave.com")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.port(), None | Some(443))
+}
+
+/// Extracts (cleaned title, `/go/v1/…` href) pairs from a Brave results
+/// page, in rank order, in the order the anchors appear. Duplicate titles
+/// (the same thread at several page numbers) are kept once — resolving
+/// both would waste a request on the identical thread.
+fn parse_brave_results(html: &str) -> Vec<(String, String)> {
+    let doc = Html::parse_document(html);
+    let Ok(anchor_selector) = Selector::parse("a[href^=\"/go/\"]") else {
+        return Vec::new();
+    };
+    let Ok(title_selector) = Selector::parse("[class~=\"search-snippet-title\"]") else {
+        return Vec::new();
+    };
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for anchor in doc.select(&anchor_selector) {
+        let Some(href) = anchor.value().attr("href") else {
+            continue;
+        };
+        let Some(title_element) = anchor.select(&title_selector).next() else {
+            continue;
+        };
+        // The `title` attribute carries the full, untruncated thread title
+        // ("... | F95zone | Adult Games | ..."); the element text can be
+        // ellipsised, so prefer the attribute.
+        let raw = title_element
+            .value()
+            .attr("title")
+            .map(str::to_string)
+            .unwrap_or_else(|| title_element.text().collect());
+        let joined = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title = brave_title_clean(&limit(&sanitize(&joined), MAX_TITLE_CHARS));
+        if title.is_empty() || seen.contains(&title) {
+            continue;
+        }
+        seen.push(title.clone());
+        out.push((title, href.to_string()));
+    }
+    out
+}
+
+/// A Brave result title without the site-name suffix Brave appends:
+/// `"Unity - Completed - Some Game [v1.0] [Dev] | F95zone | Adult Games | …"`
+/// becomes `"Unity - Completed - Some Game [v1.0] [Dev]"` (a `| Page N`
+/// segment before the suffix is dropped too).
+fn brave_title_clean(title: &str) -> String {
+    let mut cleaned = title.trim();
+    if let Some(pos) = cleaned.find(" | F95zone") {
+        cleaned = cleaned[..pos].trim_end();
+    }
+    while let Some(pos) = cleaned.rfind(" | Page ") {
+        let rest = &cleaned[pos + " | Page ".len()..];
+        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+            break;
+        }
+        cleaned = cleaned[..pos].trim_end();
+    }
+    cleaned.trim().to_string()
+}
+
+/// The real target URL embedded in a Brave `/go/v1/…` interstitial page:
+/// the first F95Zone thread address in the HTML (the interstitial is a
+/// redirect stub for exactly one target). The caller revalidates it with
+/// `canonical_thread_url` before trusting it.
+fn brave_go_target(html: &str) -> Option<String> {
+    let start = html.find("https://f95zone.to/threads/")?;
+    let rest = &html[start..];
+    let end = rest
+        .find(['"', '\'', '<', '>', ' ', '\n', '\r', '\\'])
+        .unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
 /// True when a thread is a translation *request* — someone asking for a game
 /// to be translated (F95Zone's "Translation Requests" forum) — rather than
 /// the game's own thread. Such threads are never a game's thread: they are
@@ -1063,6 +1923,10 @@ fn versions_look_equal(a: &str, b: &str) -> bool {
 ///   subtitle word, so it costs the candidate a flat penalty instead of
 ///   the mild precision dip every extra word pays. (A wanted number —
 ///   the folder really is the sequel — is matched, not penalised.)
+/// * A wanted token that is an acronym of consecutive title words
+///   ("HLHN" for "He Lives Here Now" — folder names are often shortened
+///   this way) counts as matched, and is strong enough on its own to pass
+///   the gate below: without it, a shortform name matches nothing at all.
 /// * `known_version` (the installed version as typed/guessed by the
 ///   user, `""` when unknown) is compared with the candidate's
 ///   bracketed title version: an exact match is a strong bonus, a
@@ -1114,7 +1978,32 @@ fn ranked_thread_matches(
         if have.is_empty() {
             continue;
         }
-        let matched = want.iter().filter(|t| have.contains(t)).count();
+        // Exact token matches, plus acronym matches: a wanted token of
+        // 3+ letters whose letters are the initials of consecutive title
+        // words ("HLHN" -> "He Lives Here Now"). An acronym match counts
+        // as one matched token (the title words it spans stay unmatched
+        // for precision, which the gate exception below compensates).
+        let mut matched = 0;
+        let mut acronym_matched = false;
+        for token in &want {
+            if have.contains(token) {
+                matched += 1;
+            } else if token.len() >= 3 && token.chars().all(|c| c.is_ascii_alphabetic()) {
+                let letters: Vec<char> = token.chars().collect();
+                let is_acronym = have.len() >= letters.len()
+                    && have.windows(letters.len()).any(|window| {
+                        window
+                            .iter()
+                            .zip(&letters)
+                            .all(|(word, letter)| word.starts_with(*letter))
+                    });
+                if is_acronym {
+                    matched += 1;
+                    acronym_matched = true;
+                }
+            }
+        }
+        let matched = matched.min(have.len());
         let recall = matched as f32 / want.len() as f32;
         let precision = matched as f32 / have.len() as f32;
         let f1 = if recall + precision > 0.0 {
@@ -1123,7 +2012,10 @@ fn ranked_thread_matches(
             0.0
         };
         let subset = matched >= 2 && precision >= 0.8;
-        if f1 < 0.5 && recall < 0.75 && !subset {
+        // An acronym spanning 3+ title words is a deliberate shortform of
+        // exactly this title — strong evidence on its own, even when the
+        // rest of the folder name ("Bugfix") matches nothing.
+        if f1 < 0.5 && recall < 0.75 && !subset && !acronym_matched {
             continue;
         }
         let prefix_bonus = (have.len() >= want.len() && have[..want.len()] == want[..])
@@ -1134,6 +2026,9 @@ fn ranked_thread_matches(
         // a tiebreaker and a small bonus for a title that is a prefix of the
         // folder name or vice versa.
         let mut score = recall + 0.5 * precision + if prefix_bonus { 0.1 } else { 0.0 };
+        if acronym_matched {
+            score += 0.15;
+        }
         // Unmatched numeric token(s) in the title: a sequel marker the
         // folder name does not ask for (see the doc comment). Flat, not
         // per-token, so a long numbered subtitle cannot sink a thread
@@ -1318,12 +2213,28 @@ fn version_from_title(title: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
+        IndexMeta,
         ThreadCandidate,
         ThreadInfo,
         blocked_page_error,
+        brave_go_target,
+        brave_search_url,
+        brave_title_clean,
         build_client,
+        build_search_client,
+        build_thread_index,
+        fetch_sitemap_body,
+        fetch_sitemap_index,
         fetch_thread,
+        fetch_thread_link,
         fetch_threads,
+        index_check_due,
+        parse_brave_results,
+        parse_index_meta,
+        parse_iso8601_epoch,
+        parse_sitemap_index,
+        parse_sitemap_thread_urls,
+        sitemap_candidates,
         is_duckduckgo_https_url,
         is_f95_https_url,
         is_page_blocked_error,
@@ -1470,6 +2381,274 @@ mod tests {
         assert!(pick_thread_match("", &candidates).is_none());
         // A "-pc" folder suffix does not block matching.
         assert!(pick_thread_match("A Night With: Yoruichi-pc", &candidates).is_some());
+    }
+
+    #[test]
+    fn sitemap_parts_yield_only_canonical_thread_urls() {
+        // Shaped like the real sitemap files: forum/category entries mixed
+        // with thread entries, one thread at a /page-2 suffix, one on a
+        // lookalike host wearing a /threads/ path.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<url><loc>https://f95zone.to/</loc></url>
+<url><loc>https://f95zone.to/forums/games.2/</loc></url>
+<url><loc>https://f95zone.to/threads/spunkstock-music-festival-v1-0-regulus.84487/</loc></url>
+<url><loc>https://f95zone.to/threads/a-night-with-spirit.223806/page-2</loc></url>
+<url><loc>https://evil.example/threads/spunkstock.1/</loc></url>
+<url><loc>https://www.f95zone.to/threads/spunkstock-2.200/</loc></url>
+</urlset>"#;
+        // The www entry is dropped by the exact-host prefix check (the
+        // sitemap itself only ever lists the canonical host).
+        assert_eq!(
+            parse_sitemap_thread_urls(xml),
+            vec![
+                "https://f95zone.to/threads/spunkstock-music-festival-v1-0-regulus.84487/"
+                    .to_string(),
+                "https://f95zone.to/threads/a-night-with-spirit.223806/".to_string(),
+            ]
+        );
+        assert!(parse_sitemap_thread_urls("not xml at all").is_empty());
+    }
+
+    #[test]
+    fn sitemap_index_parses_pairs_and_rejects_foreign_parts() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<sitemap><loc>https://f95zone.to/sitemap-1.xml</loc><lastmod>2026-12-28T05:38:49+00:00</lastmod></sitemap>
+<sitemap><loc>https://evil.example/sitemap-9.xml</loc><lastmod>2026-12-28T05:38:49+00:00</lastmod></sitemap>
+<sitemap><loc>https://f95zone.to/not-a-sitemap.txt</loc><lastmod>2026-12-28T05:38:49+00:00</lastmod></sitemap>
+<sitemap><loc>https://f95zone.to/sitemap-2.xml</loc></sitemap>
+</sitemapindex>"#;
+        assert_eq!(
+            parse_sitemap_index(xml),
+            vec![
+                (
+                    "https://f95zone.to/sitemap-1.xml".to_string(),
+                    "2026-12-28T05:38:49+00:00".to_string()
+                ),
+                ("https://f95zone.to/sitemap-2.xml".to_string(), String::new()),
+            ]
+        );
+        assert!(parse_sitemap_index("").is_empty());
+    }
+
+    #[test]
+    fn sitemap_candidates_rank_the_game_thread_first() {
+        let urls: Vec<String> = [
+            "https://f95zone.to/threads/spunkstock-2-v0-1-regulus.200/",
+            "https://f95zone.to/threads/spunkstock-music-festival-v1-0-regulus.84487/",
+            "https://f95zone.to/threads/mod-rpgm-completed-spunkstock-seed-mod.555/",
+            "https://f95zone.to/threads/translation-request-spunkstock.777/",
+            "https://f95zone.to/threads/upcoming-spunkstock.888/",
+            "https://f95zone.to/threads/some-other-game.999/",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        let index = build_thread_index(urls.clone());
+        let candidates = sitemap_candidates(&index, "SpunkStock v1.0 PC");
+        // Mod (slug marker), translation-request and upcoming slugs are
+        // dropped before ranking; the unrelated game never reaches the
+        // generous token threshold.
+        assert_eq!(candidates.len(), 2, "{candidates:?}");
+        // Titles are the slug's words — the numeric thread id is stripped,
+        // so it cannot read as a sequel marker — with the slugified bracket
+        // version reconstructed ("v1-0" -> "[v1.0]"), so the version digits
+        // neither pollute token matching nor lose the version signal.
+        assert!(
+            candidates.iter().all(|c| !c.title.contains("84487")),
+            "{candidates:?}"
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.title.contains("[v1.0]") && c.url.contains("music-festival")),
+            "{candidates:?}"
+        );
+        // The original beats the sequel (its unmatched "2" is penalised),
+        // with and without the installed version as a signal.
+        let picked = pick_thread_match("SpunkStock", &candidates).expect("a thread should match");
+        assert!(picked.url.contains("spunkstock-music-festival"), "{picked:?}");
+        let picked = pick_thread_match_v("SpunkStock", "v1.0", &candidates)
+            .expect("a thread should match");
+        assert!(picked.url.contains("spunkstock-music-festival"), "{picked:?}");
+        let picked = pick_thread_match("SpunkStock 2", &candidates)
+            .expect("the sequel should match");
+        assert!(picked.url.contains("spunkstock-2"), "{picked:?}");
+
+        // A long folder name still reaches its thread (3 of 5 tokens).
+        let candidates = sitemap_candidates(&index, "SpunkStock Music Festival Server Edition");
+        assert!(candidates.iter().any(|c| c.url.contains("music-festival")));
+
+        // Only non-game threads on offer: no candidates at all.
+        let only_bad = build_thread_index(urls[2..5].to_vec());
+        assert!(sitemap_candidates(&only_bad, "SpunkStock").is_empty());
+        assert!(sitemap_candidates(&index, "").is_empty());
+
+        // A token repeated in one slug counts once: "spunkstock" three
+        // times in the slug is still one shared token of the name's four
+        // (threshold two), so it cannot pass on repetition alone.
+        let repeated = build_thread_index(vec![
+            "https://f95zone.to/threads/spunkstock-spunkstock-spunkstock.1/".to_string(),
+        ]);
+        assert!(sitemap_candidates(&repeated, "SpunkStock Music Festival Extra").is_empty());
+    }
+
+    #[test]
+    fn thread_index_meta_parses_both_formats_and_due_checks_follow_the_stamp() {
+        // Current three-line format.
+        let meta = parse_index_meta("1700000000\n1700003600\n2026-12-28T05:38:49+00:00|2026-12-28T05:38:49+00:00\n")
+            .expect("well-formed meta parses");
+        assert_eq!(meta.fetched_unix, 1_700_000_000);
+        assert_eq!(meta.checked_unix, 1_700_003_600);
+        assert_eq!(meta.stamp.split('|').count(), 2);
+        // The previous two-line format still parses (checked = fetched).
+        let legacy = parse_index_meta("1700000000\n2026-12-28T05:38:49+00:00\n")
+            .expect("legacy meta parses");
+        assert_eq!(legacy.checked_unix, legacy.fetched_unix);
+        assert!(legacy.stamp.starts_with("2026-12-28"));
+        assert!(parse_index_meta("not a number\nstamp").is_none());
+        assert!(parse_index_meta("").is_none());
+
+        // ISO 8601 parsing: epoch anchors and offsets.
+        assert_eq!(parse_iso8601_epoch("1970-01-01T00:00:00+00:00"), Some(0));
+        assert_eq!(parse_iso8601_epoch("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(
+            parse_iso8601_epoch("1970-01-01T01:00:00+01:00"),
+            Some(0),
+            "a +01:00 offset shifts back to UTC"
+        );
+        assert_eq!(
+            parse_iso8601_epoch("2026-12-29T05:38:49+00:00").unwrap()
+                - parse_iso8601_epoch("2026-12-28T05:38:49+00:00").unwrap(),
+            86_400
+        );
+        assert_eq!(parse_iso8601_epoch("2026-13-01T00:00:00+00:00"), None);
+        assert_eq!(parse_iso8601_epoch("garbage"), None);
+        assert_eq!(parse_iso8601_epoch("2026-12-28"), None);
+
+        // Due checks key off the generation time in the stamp: not due
+        // until 20h after it, then throttled to one check per hour.
+        let generation = parse_iso8601_epoch("2026-12-28T05:38:49+00:00").unwrap();
+        let stamp = "2026-12-28T05:38:49+00:00".to_string();
+        let meta_at = |fetched: u64, checked: u64| IndexMeta {
+            fetched_unix: fetched,
+            checked_unix: checked,
+            stamp: stamp.clone(),
+        };
+        assert!(
+            !index_check_due(generation + 3600, Some(&meta_at(generation, generation))),
+            "an hour after generation no recheck is due"
+        );
+        assert!(
+            !index_check_due(generation + 20 * 3600 - 1, Some(&meta_at(generation, generation)))
+        );
+        assert!(
+            index_check_due(generation + 20 * 3600, Some(&meta_at(generation, generation))),
+            "20h after generation a recheck is due"
+        );
+        assert!(
+            !index_check_due(
+                generation + 30 * 3600,
+                Some(&meta_at(generation, generation + 30 * 3600 - 1800))
+            ),
+            "but not again within the hour after a check"
+        );
+        assert!(index_check_due(generation + 30 * 3600, None));
+        // Unparseable stamp: the download time becomes the reference.
+        let unparseable = IndexMeta {
+            fetched_unix: generation,
+            checked_unix: generation,
+            stamp: "not-a-timestamp".to_string(),
+        };
+        assert!(!index_check_due(generation + 3600, Some(&unparseable)));
+        assert!(index_check_due(generation + 21 * 3600, Some(&unparseable)));
+    }
+
+    #[test]
+    fn brave_results_parse_clean_and_dedupe_by_title() {
+        // Shaped like the real results page: `/go/v1/…` anchors wrapping a
+        // snippet-title div whose `title` attribute carries the full title,
+        // the same thread again at page 2 (duplicate after cleaning), a
+        // result with no snippet title, and a direct off-Brave link.
+        let html = r#"
+        <a href="/go/v1/AAA" target="_self" rel="noopener"><div class="title search-snippet-title line-clamp-1 svelte-x" title="Unity - Completed - SpunkStock: Music Festival [v1.0] [Regulus] | F95zone | Adult Games | Comics | Mods | Cheats">Unity - Completed - SpunkStock: Music Festival…</div></a>
+        <a href="/go/v1/BBB"><div class="title search-snippet-title" title="Unity - Completed - SpunkStock: Music Festival [v1.0] [Regulus] | Page 2 | F95zone | Adult Games">…</div></a>
+        <a href="/go/v1/CCC"><div class="title search-snippet-title" title="Some Other Game [v0.1] [Dev] | F95zone | Adult Games">Some Other Game</div></a>
+        <a href="/go/v1/DDD"><div class="other">No snippet title here</div></a>
+        <a href="https://example.com/game">Direct link, not a Brave redirect</a>
+        "#;
+        assert_eq!(
+            parse_brave_results(html),
+            vec![
+                (
+                    "Unity - Completed - SpunkStock: Music Festival [v1.0] [Regulus]".to_string(),
+                    "/go/v1/AAA".to_string(),
+                ),
+                ("Some Other Game [v0.1] [Dev]".to_string(), "/go/v1/CCC".to_string()),
+            ]
+        );
+        assert!(parse_brave_results("<html><body>no results</body></html>").is_empty());
+    }
+
+    #[test]
+    fn brave_title_cleaning_and_redirect_targets() {
+        assert_eq!(
+            brave_title_clean("Unity - Completed - Some Game [v1.0] [Dev] | F95zone | Adult Games | Comics"),
+            "Unity - Completed - Some Game [v1.0] [Dev]"
+        );
+        assert_eq!(
+            brave_title_clean("Some Game [v1.0] [Dev] | Page 12 | F95zone | Adult Games"),
+            "Some Game [v1.0] [Dev]"
+        );
+        assert_eq!(brave_title_clean("Page Turner [v0.2]"), "Page Turner [v0.2]");
+        assert_eq!(brave_title_clean("  Trimmed  "), "Trimmed");
+
+        // The interstitial embeds the real target in its scripts/markup.
+        let body = r#"<html><head><script>var target = "https://f95zone.to/threads/spunkstock-music-festival-v1-0-regulus.84487/";</script></head></html>"#;
+        assert_eq!(
+            brave_go_target(body).as_deref(),
+            Some("https://f95zone.to/threads/spunkstock-music-festival-v1-0-regulus.84487/")
+        );
+        assert!(brave_go_target("<html>no target here</html>").is_none());
+
+        // The search address carries the same site restriction as DuckDuckGo.
+        let url = brave_search_url("Some Game").expect("search address builds");
+        assert_eq!(url.host_str(), Some("search.brave.com"));
+        assert_eq!(url.path(), "/search");
+        assert!(url.query().unwrap_or_default().contains("site%3Af95zone.to%2Fthreads"));
+    }
+
+    #[test]
+    fn acronym_folder_names_match_expanded_titles() {
+        // The reported case: the folder is the shortform "HLHN Bugfix" for
+        // "He Lives Here Now" — no token of the name appears in the title,
+        // yet the acronym spells the title's word initials exactly.
+        let candidate = |title: &str, slug: &str| ThreadCandidate {
+            title: title.to_string(),
+            url: format!("https://f95zone.to/threads/{slug}/"),
+        };
+        let hlhn = candidate(
+            "Unity - He Lives Here Now [v6.6h Fix] [EvilGuest]",
+            "he-lives-here-now-v6-6h-fix-evilguest.253435",
+        );
+        let picked = pick_thread_match("HLHN Bugfix", std::slice::from_ref(&hlhn))
+            .expect("HLHN should match He Lives Here Now");
+        assert_eq!(picked.url, hlhn.url);
+
+        // The initials must all line up: a 3-word title cannot spell a
+        // 4-letter acronym, and a different 4th initial does not match.
+        let short = candidate("Happy Little Hippo [v1.0] [Dev]", "happy-little-hippo.1");
+        assert!(pick_thread_match("HLHN", std::slice::from_ref(&short)).is_none());
+        let wrong_initial = candidate(
+            "He Lives Here Forever [v1.0] [Dev]",
+            "he-lives-here-forever.2",
+        );
+        assert!(pick_thread_match("HLHN", std::slice::from_ref(&wrong_initial)).is_none());
+
+        // The expanded name itself still matches as before.
+        assert!(pick_thread_match("He Lives Here Now", std::slice::from_ref(&hlhn)).is_some());
     }
 
     #[test]
@@ -1808,6 +2987,76 @@ mod tests {
         assert_eq!(
             blocked_page_error("HTTP 404 Not Found".to_string(), true),
             "HTTP 404 Not Found"
+        );
+    }
+
+    /// Live discovery sources: the public sitemap index/part files parse
+    /// into thread URLs, and a Brave search for a known game resolves to
+    /// its real thread. Live-network; run explicitly with
+    /// `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "live discovery network test"]
+    fn live_sitemap_and_brave_discovery_find_spunkstock() {
+        let client = build_search_client().expect("client should build");
+
+        let index = fetch_sitemap_index(&client).expect("sitemap index should fetch");
+        assert!(!index.is_empty(), "sitemap index lists no parts");
+        let (first_part, _) = &index[0];
+        let body = fetch_sitemap_body(&client, first_part).expect("sitemap part should fetch");
+        let urls = parse_sitemap_thread_urls(&body);
+        assert!(
+            urls.iter().any(|u| u.contains("spunkstock")),
+            "no spunkstock thread in {} parsed URLs from {first_part}",
+            urls.len()
+        );
+
+        let candidates = super::brave_candidates(&client, "SpunkStock", &|| {});
+        assert!(
+            candidates.iter().any(|c| c.url.contains("spunkstock")),
+            "brave discovery found no spunkstock thread: {candidates:?}"
+        );
+    }
+
+    /// End-to-end find: the sitemap index download (first run; cached
+    /// afterwards in the real app-data folder), slug candidates, ranking
+    /// and verification fetch together must land on the original
+    /// SpunkStock thread, not the sequel. Live-network;
+    /// run explicitly with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "live find-thread-link network test"]
+    fn live_find_thread_link_lands_on_the_original_thread() {
+        let search_client = build_search_client().expect("search client should build");
+        let thread_client = build_client().expect("client should build");
+        // The app's own plumbing: parsed display name and installed
+        // version travel separately.
+        let found = fetch_thread_link(
+            &search_client,
+            &thread_client,
+            "SpunkStock",
+            "v1.0",
+            &|| {},
+        )
+        .expect("the find should succeed");
+        assert!(
+            found.url.contains("spunkstock-music-festival") && found.url.contains(".84487"),
+            "unexpected thread: {found:?}"
+        );
+    }
+
+    /// The shortform-name case: "HLHN Bugfix" is not in any slug, so the
+    /// sitemap misses and Brave has to find "He Lives Here Now" — the
+    /// acronym ranking match is what keeps its candidate. Live-network;
+    /// run explicitly with `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "live find-thread-link network test"]
+    fn live_find_thread_link_expands_acronym_folder_names() {
+        let search_client = build_search_client().expect("search client should build");
+        let thread_client = build_client().expect("client should build");
+        let found = fetch_thread_link(&search_client, &thread_client, "HLHN Bugfix", "", &|| {})
+            .expect("the acronym find should succeed");
+        assert!(
+            found.url.contains("he-lives-here-now"),
+            "unexpected thread: {found:?}"
         );
     }
 

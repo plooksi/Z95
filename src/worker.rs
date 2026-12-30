@@ -42,7 +42,17 @@ pub enum CheckKind {
         version: String,
         candidates: Vec<ThreadCandidate>,
     },
+    /// Build (or load) the local sitemap thread index before thread
+    /// finding starts, so the first-ever download happens as its own
+    /// visible step instead of silently inside a find (see
+    /// `crate::app`'s thread-index state). Answering with an error means
+    /// no usable index exists (no cache and the download failed); the
+    /// response id is `INDEX_JOB_ID`.
+    EnsureThreadIndex,
 }
+
+/// The response id of an `EnsureThreadIndex` job (game ids start at 1).
+pub const INDEX_JOB_ID: u64 = 0;
 
 impl CheckKind {
     /// Every game id a response must be emitted for (for panic recovery:
@@ -52,6 +62,10 @@ impl CheckKind {
         match self {
             CheckKind::Thread { id, .. } | CheckKind::FindThread { id, .. } => vec![*id],
             CheckKind::VerifyCandidates { id, .. } => vec![*id],
+            // The index job is answered for too: a panic mid-download must
+            // still produce its (error) response, or the app would wait on
+            // the build screen forever.
+            CheckKind::EnsureThreadIndex => vec![INDEX_JOB_ID],
             CheckKind::Threads { threads } => threads.iter().map(|(id, _)| *id).collect(),
         }
     }
@@ -64,6 +78,8 @@ pub struct CheckRequest {
 pub enum CheckOutcome {
     Thread(ThreadInfo),
     FoundThread(ThreadCandidate),
+    /// The thread index is built/loaded and usable (see `EnsureThreadIndex`).
+    ThreadIndexBuilt,
 }
 
 pub struct CheckResponse {
@@ -188,6 +204,37 @@ impl Worker {
                                     Err(e) => Err(e.clone()),
                                 };
                                 res_tx.send(CheckResponse { id, result }).is_ok()
+                            }
+                            CheckKind::EnsureThreadIndex => {
+                                // Downloads on the search client (its
+                                // redirect policy is the permissive one);
+                                // only the extracted thread URLs are kept.
+                                // A failure disables further silent retries
+                                // for the run: the app shows the error and
+                                // its retry clears the flag (see `crate::f95`).
+                                let result = match &search_client {
+                                    Ok(c) => match f95::ensure_thread_index(c, &pace) {
+                                        Some(_) => Ok(CheckOutcome::ThreadIndexBuilt),
+                                        None => {
+                                            f95::set_thread_index_disabled(true);
+                                            Err(
+                                                "could not download the F95Zone thread index \
+                                                 (about 28 MB, first time only) — check your \
+                                                 internet connection and try again, or continue \
+                                                 without it: thread finding then uses web search \
+                                                 only"
+                                                    .into(),
+                                            )
+                                        }
+                                    },
+                                    Err(e) => Err(e.clone()),
+                                };
+                                res_tx
+                                    .send(CheckResponse {
+                                        id: INDEX_JOB_ID,
+                                        result,
+                                    })
+                                    .is_ok()
                             }
                         }
                     }));

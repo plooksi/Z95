@@ -272,6 +272,9 @@ impl App {
                     self.persist();
                 }
                 self.onboarding.answered += 1;
+                if !self.onboarding.answered_ids.contains(&id) {
+                    self.onboarding.answered_ids.push(id);
+                }
                 self.onboarding.current = None;
             }
             Some(OnboardAction::Skip) => {
@@ -283,6 +286,12 @@ impl App {
                     self.persist();
                 }
                 self.onboarding.answered += 1;
+                // Recorded explicitly (not just via the skipped flag): in a
+                // "handle all" showing the queue includes skipped games,
+                // and without this the same game comes straight back.
+                if !self.onboarding.answered_ids.contains(&id) {
+                    self.onboarding.answered_ids.push(id);
+                }
                 self.onboarding.current = None;
             }
             Some(OnboardAction::FindLink) => {
