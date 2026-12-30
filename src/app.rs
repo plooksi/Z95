@@ -218,6 +218,11 @@ pub(crate) struct OnboardingState {
     /// How many games have been confirmed/skipped on the current page showing,
     /// for the progress bar (total = answered + remaining).
     pub(crate) answered: usize,
+    /// Games answered on this showing, by id. The queue drops these
+    /// unconditionally — in a "handle all" showing (`include_skipped`) a
+    /// game skipped *now* must still leave the queue, or Skip appears to
+    /// do nothing and the same game is asked again immediately.
+    pub(crate) answered_ids: Vec<u64>,
     /// Which game the onboarding form buffers currently belong to (they are
     /// reset whenever the current onboarding game changes).
     pub(crate) current: Option<u64>,
@@ -396,6 +401,7 @@ impl OnboardingState {
         self.include_skipped = include_skipped;
         self.run_id = self.run_id.wrapping_add(1);
         self.answered = 0;
+        self.answered_ids.clear();
         self.current = None;
         // The buffers its doc promises reset: a showing after a previous
         // one must not inherit the last game's typed version/URL.
@@ -432,15 +438,19 @@ impl OnboardingState {
                 .iter()
                 .copied()
                 .filter(|id| {
-                    source.iter().any(|g| {
-                        g.id == *id
-                            && !g.version_confirmed
-                            && (self.include_skipped || !g.onboarding_skipped)
-                    })
+                    !self.answered_ids.contains(id)
+                        && source.iter().any(|g| {
+                            g.id == *id
+                                && !g.version_confirmed
+                                && (self.include_skipped || !g.onboarding_skipped)
+                        })
                 })
                 .collect();
         }
         onboarding_candidates_for(source, self.include_skipped)
+            .into_iter()
+            .filter(|id| !self.answered_ids.contains(id))
+            .collect()
     }
 
     /// Closes this showing, clearing demo games too: demo ids must not
@@ -451,6 +461,7 @@ impl OnboardingState {
         self.demo.clear();
         self.snapshot = None;
         self.current = None;
+        self.answered_ids.clear();
     }
 }
 
@@ -2487,7 +2498,10 @@ impl App {
                     // a blocked link search under the name it was
                     // submitted with, a challenged thread page for its
                     // check. Everything else is just reported below.
-                    if was_finding && f95::is_search_blocked_error(&e) {
+                    // A game skipped while its find was running stays
+                    // skipped: its blocked search must not hijack the
+                    // window with a browser session afterwards.
+                    if was_finding && !entry.check_paused() && f95::is_search_blocked_error(&e) {
                         escalations.push(QueuedVerify::Search {
                             id,
                             name: search_name
@@ -2764,6 +2778,15 @@ mod tests {
         assert!(!state.include_skipped);
         assert_eq!(state.queue(&games), vec![1, 4]);
         assert_eq!(state.run_id, 2);
+
+        // Regression: in an include-skipped showing, a game *skipped during
+        // the showing* must still leave the queue (via answered_ids) —
+        // otherwise Skip keeps re-asking the same game forever there.
+        state.start(true);
+        state.answered_ids.push(3);
+        assert_eq!(state.queue(&games), vec![1, 4]);
+        state.answered_ids.push(1);
+        assert_eq!(state.queue(&games), vec![4]);
 
         // Demo mode overrides the library queue either way.
         state.demo = demo_onboarding_games();
