@@ -37,18 +37,10 @@ impl App {
     pub(crate) fn tracked_tab_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let total = self.library.watchlist.len();
         let with_url = self.library.watchlist.iter().filter(|g| !g.thread_url.is_empty()).count();
-        let checked = self
-            .library
-            .watchlist
-            .iter()
-            .filter(|g| g.latest_version.is_some())
-            .count();
         let summary = format!(
-            "{}, {} {} a thread link, {} checked",
-            counted(total, "tracked game", "tracked games"),
+            "{}, {} linked",
+            counted(total, "game", "games"),
             counted(with_url, "game", "games"),
-            if with_url == 1 { "has" } else { "have" },
-            counted(checked, "game", "games"),
         );
 
         let width = ui.available_width();
@@ -58,7 +50,7 @@ impl App {
         ui.add(
             egui::Label::new(
                 RichText::new(
-                    "Games you haven't installed yet. Z95 watches their threads for new versions.",
+                    "Games that aren't installed, which you want to track.",
                 )
                 .small()
                 .color(p.text_secondary),
