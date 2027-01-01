@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+          components: clippy
+      - name: Build
+        run: cargo build --locked --target x86_64-pc-windows-msvc
+      - name: Test
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Clippy
+        run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-about
+      - name: Regenerate the embedded licenses listing and check for drift
+        shell: bash
+        run: |
+          cargo about generate --format json -o licenses.raw.json --locked
+          python3 tools/slim_licenses.py licenses.raw.json assets/licenses.json
+          git diff --exit-code -- assets/licenses.json
