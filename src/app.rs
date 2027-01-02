@@ -276,6 +276,10 @@ pub(crate) struct App {
     pub(crate) pending: usize,
     /// Failed checks in the current batch, reported once the batch finishes.
     pub(crate) batch_failed: usize,
+    /// A game in the current batch failed because the version tracker
+    /// itself blocked the connection (HTTP 403): the batch summary names
+    /// that reason instead of a bare failure count.
+    pub(crate) batch_tracker_blocked: bool,
     /// Games whose thread checks finished since the last batch summary.
     /// The summary's update count is scoped to these, so checking one
     /// up-to-date game does not toast about another game's update.
@@ -537,6 +541,7 @@ impl App {
             worker: Worker::spawn(theme::test_context(Mode::Dark)),
             pending: 0,
             batch_failed: 0,
+            batch_tracker_blocked: false,
             checked_since_summary: Vec::new(),
             batch_ids: Vec::new(),
             batch_deferred: Vec::new(),
@@ -595,6 +600,7 @@ impl App {
             worker: Worker::spawn(cc.egui_ctx.clone()),
             pending: 0,
             batch_failed: 0,
+            batch_tracker_blocked: false,
             checked_since_summary: Vec::new(),
             batch_ids: Vec::new(),
             batch_deferred: Vec::new(),
@@ -1939,6 +1945,7 @@ impl App {
                         self.batch_deferred.clear();
                         self.checked_since_summary.clear();
                         self.batch_failed = 0;
+                        self.batch_tracker_blocked = false;
                     }
                     let fresh: Vec<u64> = ids
                         .into_iter()
@@ -1997,6 +2004,7 @@ impl App {
                     self.batch_deferred.clear();
                     self.checked_since_summary.clear();
                     self.batch_failed = 0;
+                    self.batch_tracker_blocked = false;
                 }
                 let fresh: Vec<u64> = ids
                     .into_iter()
@@ -2313,16 +2321,22 @@ impl App {
             .iter()
             .any(|g| g.current_version.is_empty() && checked.contains(&g.id));
         let failed = self.batch_failed;
+        let tracker_blocked = std::mem::take(&mut self.batch_tracker_blocked);
         self.batch_ids.clear();
         self.batch_failed = 0;
         // A single-game batch reports on its own game (row status,
         // details-pane error) — a batch toast would merely duplicate it.
         if expected > 1 {
             if failed > 0 {
-                self.notify_toast(
-                    Severity::Warning,
-                    format!("{} could not be checked", counted(failed, "game", "games")),
-                );
+                let message = if tracker_blocked {
+                    format!(
+                        "{} could not be checked — F95Zone's version tracker is blocking requests (HTTP 403)",
+                        counted(failed, "game", "games")
+                    )
+                } else {
+                    format!("{} could not be checked", counted(failed, "game", "games"))
+                };
+                self.notify_toast(Severity::Warning, message);
             } else if updates > 0 {
                 self.notify_toast(
                     Severity::Info,
@@ -2398,6 +2412,7 @@ impl App {
         self.batch_deferred.clear();
         self.checked_since_summary.clear();
         self.batch_failed = 0;
+        self.batch_tracker_blocked = false;
         self.notify(
             Severity::Error,
             "Background checks stopped unexpectedly — restart Z95 to try again",
@@ -2493,6 +2508,11 @@ impl App {
                     found_count += 1;
                 }
                 Err(e) => {
+                    // The version tracker itself blocked this connection:
+                    // remembered for the batch summary toast (and, by
+                    // `is_page_blocked_error`'s shape, never escalated).
+                    let tracker_blocked =
+                        e.contains("version tracker check failed: HTTP 403");
                     // Bot-check failures resume automatically in the
                     // browser (queued now, started by `poll_verify`):
                     // a blocked link search under the name it was
@@ -2523,7 +2543,17 @@ impl App {
                     // `resolve_deferred_verify`), so the summary cannot fire
                     // before the retry it is about to start.
                     if !was_finding && self.batch_ids.contains(&id) {
-                        let escalated = escalations.iter().any(|q| matches!(q, QueuedVerify::Thread { id: qid, .. } if *qid == id));
+                        if tracker_blocked {
+                            self.batch_tracker_blocked = true;
+                        }
+                        // Deferred only if the escalation can actually be
+                        // queued (`enqueue_verify` drops it otherwise — no
+                        // runtime, or user-cancelled sessions): a deferred
+                        // game whose session never starts would otherwise
+                        // block the batch summary forever.
+                        let escalated = self.webview2_available
+                            && !self.auto_verify_suppressed
+                            && escalations.iter().any(|q| matches!(q, QueuedVerify::Thread { id: qid, .. } if *qid == id));
                         if escalated {
                             if !self.batch_deferred.contains(&id) {
                                 self.batch_deferred.push(id);
@@ -2894,6 +2924,7 @@ mod tests {
             worker: Worker::spawn(ctx),
             pending: 0,
             batch_failed: 0,
+            batch_tracker_blocked: false,
             checked_since_summary: Vec::new(),
             batch_ids: Vec::new(),
             batch_deferred: Vec::new(),
@@ -2985,6 +3016,7 @@ mod tests {
             worker: Worker::spawn(ctx),
             pending: 0,
             batch_failed: 0,
+            batch_tracker_blocked: false,
             checked_since_summary: Vec::new(),
             batch_ids: Vec::new(),
             batch_deferred: Vec::new(),
@@ -3103,6 +3135,7 @@ mod tests {
             worker: Worker::spawn(ctx),
             pending: 0,
             batch_failed: 0,
+            batch_tracker_blocked: false,
             checked_since_summary: Vec::new(),
             batch_ids: Vec::new(),
             batch_deferred: Vec::new(),
@@ -3186,6 +3219,7 @@ mod tests {
             worker: Worker::spawn(ctx),
             pending: 0,
             batch_failed: 0,
+            batch_tracker_blocked: false,
             checked_since_summary: Vec::new(),
             batch_ids: Vec::new(),
             batch_deferred: Vec::new(),

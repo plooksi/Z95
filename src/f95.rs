@@ -167,13 +167,40 @@ pub(crate) fn is_search_blocked_error(error: &str) -> bool {
     error.starts_with(SEARCH_BLOCKED_PREFIX)
 }
 
+/// Whether an error from the version-tracker endpoint is its HTTP 403:
+/// Cloudflare now challenges/blocks the endpoint itself for flagged
+/// clients, which the callers treat like a challenged thread page (fall
+/// through to the page scrape, then to the browser) instead of a plain
+/// request failure.
+fn is_http_403(error: &str) -> bool {
+    error.starts_with("HTTP 403")
+}
+
 /// Whether a thread-check error means Cloudflare challenged the thread
 /// page scrape (HTTP 403, with or without `blocked_page_error`'s
 /// explanation), as opposed to a network failure or a semantic rejection.
-/// The app matches on it to automatically resume the check in the embedded
-/// browser, where the user passes the challenge and the page is read back.
+/// (A tracker 403 reported by the batch path is deliberately not this:
+/// it fails the batch plainly, with no per-game browser sessions — see
+/// `tracker_failure_message`.) The app matches on it to automatically
+/// resume the check in the embedded browser, where the user passes the
+/// challenge and the page is read back.
 pub(crate) fn is_page_blocked_error(error: &str) -> bool {
-    error.starts_with("HTTP 403") || error.contains("Cloudflare challenged")
+    is_http_403(error) || error.contains("Cloudflare challenged")
+}
+
+/// The user-facing message for a failed version-tracker request. A 403
+/// means the tracker endpoint itself is blocking this connection, which
+/// the bare status does not say: every game in the batch fails the same
+/// way, and the batch path reports it per game (see `fetch_threads`)
+/// instead of escalating each one to a browser session.
+fn tracker_failure_message(error: &str) -> String {
+    if is_http_403(error) {
+        format!(
+            "version tracker check failed: {error} — F95Zone's version tracker is blocking this connection; try again later"
+        )
+    } else {
+        format!("version tracker check failed: {error}")
+    }
 }
 
 /// The DuckDuckGo search address for `name` (see `SEARCH_URL`), shared by
@@ -290,7 +317,10 @@ pub fn fetch_thread(client: &Client, input: &str) -> Result<ThreadInfo, String> 
         // reported as itself: falling back would turn one failed request
         // into a scrape against the very Cloudflare challenge the page
         // path exists to avoid, and would mislabel "you are offline" as
-        // a Cloudflare block.
+        // a Cloudflare block. The exception is HTTP 403: Cloudflare now
+        // challenges the checker endpoint itself for flagged clients, so
+        // it gets the challenged-page treatment below (scrape, then the
+        // app's browser escalation) instead of dead-ending here.
         match fetch_sam_version(client, id) {
             Ok(Some(version)) => {
                 return Ok(ThreadInfo {
@@ -299,7 +329,8 @@ pub fn fetch_thread(client: &Client, input: &str) -> Result<ThreadInfo, String> 
                 });
             }
             Ok(None) => {}
-            Err(e) => return Err(format!("version tracker check failed: {e}")),
+            Err(e) if is_http_403(&e) => {}
+            Err(e) => return Err(tracker_failure_message(&e)),
         }
     }
 
@@ -362,12 +393,16 @@ pub fn fetch_threads(
     // Tracker sweep, one chunk request at a time, reporting each chunk's
     // hits before asking for the next chunk so a large batch streams in
     // instead of landing all at once at the end. A failed chunk (network,
-    // HTTP error) yields no versions for its ids, exactly as a failed single
-    // lookup does in `fetch_thread`: those games fall through to the page
-    // scrape below.
+    // HTTP error — including a 403 from the tracker endpoint itself) is
+    // reported per game as its result, exactly as a failed single lookup
+    // is in `fetch_thread` minus its 403 page fallthrough: in a batch
+    // there is no per-game browser session to fall back to, so a blocked
+    // tracker fails the batch plainly instead of queueing a browser
+    // session per game. Definitive misses fall through to the page
+    // scrapes below.
     let mut tracked: HashMap<u64, String> = HashMap::new();
     // Ids whose chunk request *failed*: they get that error as their
-    // result, not a page scrape (see `fetch_thread`).
+    // result, not a page scrape (see the sweep comment above).
     let mut sam_failed: HashSet<u64> = HashSet::new();
     let mut first_request = true;
     for chunk in thread_ids.chunks(SAM_MAX_IDS) {
@@ -397,7 +432,7 @@ pub fn fetch_threads(
             }
             Err(e) => {
                 sam_failed.extend(chunk.iter().copied());
-                let message = format!("version tracker check failed: {e}");
+                let message = tracker_failure_message(&e);
                 for entry in &entries {
                     if let Ok(url) = &entry.parsed
                         && let Some(thread_id) = thread_id_from_url(url)
@@ -2242,6 +2277,7 @@ mod tests {
         normalize_thread_url,
         search_url,
         thread_info_from_html,
+        tracker_failure_message,
         thread_id_from_url,
         parse_sam_versions,
         is_request_error,
@@ -2293,6 +2329,16 @@ mod tests {
             "HTTP 403 Forbidden — Cloudflare challenged the thread page..."
         ));
         assert!(!is_page_blocked_error("HTTP 500 Internal Server Error"));
+        // A tracker 403 as reported by the batch path is not a page
+        // block: it must not escalate to per-game browser sessions. Its
+        // message explains the block instead of leaving a bare status.
+        let tracker_403 = tracker_failure_message("HTTP 403 Forbidden");
+        assert!(tracker_403.contains("blocking this connection"), "{tracker_403}");
+        assert!(!is_page_blocked_error(&tracker_403));
+        assert_eq!(
+            tracker_failure_message("HTTP 503 Service Unavailable"),
+            "version tracker check failed: HTTP 503 Service Unavailable"
+        );
         assert!(!is_page_blocked_error("That thread is a mod, not a game thread"));
         assert!(!is_search_blocked_error(
             "No F95Zone thread confidently matches that name — enter the thread URL manually"

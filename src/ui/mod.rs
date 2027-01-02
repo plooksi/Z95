@@ -543,6 +543,7 @@ mod tests {
             worker: Worker::spawn(ctx.clone()),
             pending,
             batch_failed: 0,
+            batch_tracker_blocked: false,
             checked_since_summary: Vec::new(),
             batch_ids: Vec::new(),
             batch_deferred: Vec::new(),
